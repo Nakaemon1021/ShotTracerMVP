@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSCameraUsageDescription</key>
+	<string>ゴルフボールの弾道を計測するためにカメラを使用します。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ショットのインパクト音を検出して弾道計測の精度を高めるためにマイクを使用します。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>スイング動画を自動保存するために使用します</string>
 </dict>

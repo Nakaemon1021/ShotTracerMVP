@@ -8,7 +8,9 @@
 import Foundation
 import AVFoundation
 import Vision
+import CoreML
 import CoreGraphics
+import ImageIO
 import Combine
 import SwiftUI
 import UIKit
@@ -30,9 +32,18 @@ class MeasurementViewModel: ObservableObject {
     @Published var debugBoundingBoxNormalized: CGRect? = nil
     @Published var currentZoomScale: CGFloat = 1.0
     
-    private var lockedBallCenter: CGPoint? = nil
+    private(set) var lockedBallCenter: CGPoint? = nil
+    private var isContinuousAutoMode = false
+    private var isWaitingToSearchForNextBall = false
+    private let autoSearchPoint = CGPoint(x: 0.5, y: 0.65)
     private var videoShotTime: Double = 0.0
     private var simulatedHangTime: Double = 5.5 // 物理シミュレーションによる実際の滞空時間を保持
+    private struct TimedTrackedPoint {
+        let point: CGPoint
+        let presentationTime: CMTime
+    }
+    private var liveTrackedSamples: [TimedTrackedPoint] = []
+    private var activeVideoNominalFPS: Double = 60.0
     
     // 参考動画風のマゼンタスタイル
     let tracerColor: Color = Color(red: 0.9, green: 0.1, blue: 0.4) // マゼンタレッド
@@ -47,6 +58,7 @@ class MeasurementViewModel: ObservableObject {
         case searching = "SCANNING"
         case armed = "READY"
         case shotTracking = "TRACKING"
+        case waitingForNextBall = "NEXT BALL"
     }
 
     struct ShotMetrics {
@@ -89,9 +101,22 @@ class MeasurementViewModel: ObservableObject {
         let fallHorizontalRate: CGFloat
     }
 
+    private struct LumaFrame {
+        let width: Int
+        let height: Int
+        let values: [UInt8]
+    }
+
+    private struct CoreMLFlightDetection {
+        let candidate: (box: CGRect, confidence: VNConfidence)?
+        let diagnostics: [String]
+    }
+
     let camera = CameraManager()
+    @Published private(set) var isVideoMode: Bool = false
     private var currentVideoURL: URL?
-    private var isVideoMode: Bool = false
+    private var activeExportVideoURLs: Set<URL> = []
+    private var videoAnalysisTask: Task<Void, Never>?
     
     // =====================================================================
     // ★ 物理幾何学定数 (ゴルフボール仕様 & 空力定数)
@@ -105,10 +130,33 @@ class MeasurementViewModel: ObservableObject {
     private var targetCd: Double = 0.22  // 空力抗力係数 (Cd値)
     private var expectedSpin: Double = 3000.0 // 推定初期スピン量 (rpm)
     private var spinDecayRate: Double = 12.0 // スピン減衰定数 (秒)
+    private lazy var golfBallDetector: VNCoreMLModel? = {
+        guard let modelURL = Bundle.main.url(
+            forResource: "MyObjectDetector 5",
+            withExtension: "mlmodelc"
+        ) else {
+            print("❌ Core ML model MyObjectDetector 5.mlmodelc was not found.")
+            return nil
+        }
+
+        do {
+            return try VNCoreMLModel(
+                for: MLModel(contentsOf: modelURL)
+            )
+        } catch {
+            print("❌ Core ML model load failed: \(error)")
+            return nil
+        }
+    }()
 
     init() {
         setupCallbacks()
         updateClubPhysics()
+    }
+
+    deinit {
+        videoAnalysisTask?.cancel()
+        removeCurrentImportedVideo()
     }
 
     private func updateClubPhysics() {
@@ -262,8 +310,12 @@ class MeasurementViewModel: ObservableObject {
     }
     
     func resetTracer() {
+        videoAnalysisTask?.cancel()
+        videoAnalysisTask = nil
         tracerPointsNormalized.removeAll()
+        liveTrackedSamples.removeAll()
         camera.pointsToDraw.removeAll()
+        activeVideoNominalFPS = 60.0
 
         metrics = ShotMetrics()
         phase = .idle
@@ -276,6 +328,8 @@ class MeasurementViewModel: ObservableObject {
         debugBoundingBoxNormalized = nil
         lockedBallCenter = nil
         videoShotTime = 0.0
+        isContinuousAutoMode = false
+        isWaitingToSearchForNextBall = false
 
         camera.stopTracking()
 
@@ -284,8 +338,17 @@ class MeasurementViewModel: ObservableObject {
         }
     }
 
-    func armTracking(atPixelPoint point: CGPoint) {
+    func armTracking(atPixelPoint point: CGPoint, in containerSize: CGSize = .zero) {
+        isContinuousAutoMode = false
+        isWaitingToSearchForNextBall = false
+        tracerPointsNormalized.removeAll()
+        liveTrackedSamples.removeAll()
+        camera.pointsToDraw.removeAll()
+        metrics = ShotMetrics()
+
         if isVideoMode {
+            videoAnalysisTask?.cancel()
+            videoAnalysisTask = nil
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, let normPoint = self.aimPointNormalized else { return }
                 self.lockedBallCenter = normPoint
@@ -303,11 +366,43 @@ class MeasurementViewModel: ObservableObject {
                 if let url = self.currentVideoURL { self.runVideoAnalysisLoop(at: url) }
             }
         } else {
-            self.aimPointNormalized = point
-            self.lockedBallCenter = point
+            let effectiveSize: CGSize
+            if containerSize.width > 0 && containerSize.height > 0 {
+                effectiveSize = containerSize
+            } else if let bounds = camera.previewLayer?.bounds,
+                      bounds.width > 0 && bounds.height > 0 {
+                effectiveSize = bounds.size
+            } else {
+                effectiveSize = .zero
+            }
+
+            let normalizedPoint: CGPoint
+            if effectiveSize.width > 0 && effectiveSize.height > 0 {
+                normalizedPoint = CGPoint(
+                    x: min(max(point.x / effectiveSize.width, 0.0), 1.0),
+                    y: min(max(point.y / effectiveSize.height, 0.0), 1.0)
+                )
+            } else {
+                normalizedPoint = CGPoint(
+                    x: min(max(point.x, 0.0), 1.0),
+                    y: min(max(point.y, 0.0), 1.0)
+                )
+            }
+
+            let aspect = (effectiveSize.width > 0 && effectiveSize.height > 0)
+                ? (effectiveSize.width / effectiveSize.height)
+                : (16.0 / 9.0)
             let boxWidth: CGFloat = 0.05
-            let boxHeight: CGFloat = boxWidth * (16.0 / 9.0)
-            self.debugBoundingBoxNormalized = CGRect(x: point.x - boxWidth/2, y: point.y - boxHeight/2, width: boxWidth, height: boxHeight)
+            let boxHeight: CGFloat = boxWidth * aspect
+
+            self.aimPointNormalized = normalizedPoint
+            self.lockedBallCenter = normalizedPoint
+            self.debugBoundingBoxNormalized = CGRect(
+                x: normalizedPoint.x - boxWidth / 2,
+                y: normalizedPoint.y - boxHeight / 2,
+                width: boxWidth,
+                height: boxHeight
+            )
             camera.armTracking(atPixelPoint: point)
             self.phase = .armed
             self.hintText = "準備完了（手動ロック）"
@@ -315,10 +410,59 @@ class MeasurementViewModel: ObservableObject {
     }
 
     func startAutoMode() {
+        if isVideoMode {
+            videoAnalysisTask?.cancel()
+            videoAnalysisTask = nil
+            removeCurrentImportedVideo()
+            isVideoMode = false
+            videoThumbnail = nil
+            camera.start()
+        }
         self.resetTracer()
+        isContinuousAutoMode = true
         self.phase = .searching
         self.hintText = "点線の枠内にボールを置いてください"
-        camera.startAutoDetection(atNormalizedViewPoint: CGPoint(x: 0.5, y: 0.65))
+        camera.startAutoDetection(atNormalizedViewPoint: autoSearchPoint)
+    }
+
+    func returnToLiveCamera() {
+        videoAnalysisTask?.cancel()
+        videoAnalysisTask = nil
+        removeCurrentImportedVideo()
+        isVideoMode = false
+        videoThumbnail = nil
+        resetTracer()
+        isTapEnabled = true
+        camera.start()
+    }
+
+    private func waitForNextBall() {
+        guard isContinuousAutoMode, !isVideoMode else {
+            return
+        }
+
+        tracerPointsNormalized.removeAll()
+        liveTrackedSamples.removeAll()
+        camera.pointsToDraw.removeAll()
+        aimPointNormalized = nil
+        lockedBallCenter = nil
+        debugBoundingBoxNormalized = nil
+        isWaitingToSearchForNextBall = true
+        phase = .waitingForNextBall
+        hintText = "前のショットを保存中です。次のボールをお待ちください"
+    }
+
+    private func searchForNextBallWhenReady() {
+        guard isWaitingToSearchForNextBall,
+              isContinuousAutoMode,
+              !isVideoMode else {
+            return
+        }
+
+        isWaitingToSearchForNextBall = false
+        phase = .searching
+        hintText = "次のボールを探しています"
+        camera.startAutoDetection(atNormalizedViewPoint: autoSearchPoint)
     }
     
     func setZoom(scale: CGFloat) {
@@ -326,20 +470,38 @@ class MeasurementViewModel: ObservableObject {
         camera.setZoom(scale: scale)
     }
 
+    func stopMeasurement() {
+        videoAnalysisTask?.cancel()
+        videoAnalysisTask = nil
+        camera.stopTracking()
+        camera.stop()
+    }
+
     func forceEndAndSave() {
         guard phase == .shotTracking else { return }
+        isContinuousAutoMode = false
+        isWaitingToSearchForNextBall = false
         self.runBallisticSimulation()
+        let savedPoints = self.tracerPointsNormalized
         self.phase = .idle
         self.hintText = "計測完了（手動）：弾道を予測保存します"
         
         if isVideoMode, let rawURL = currentVideoURL {
             exportImportedVideo(rawURL: rawURL)
         } else {
-            self.camera.stopRecordingWithMetrics(carry: self.metrics.carryYards, speed: self.metrics.ballSpeedMS, launch: self.metrics.launchDeg, apex: self.metrics.apexFeet)
+            self.camera.stopRecordingWithMetrics(
+                points: savedPoints,
+                carry: self.metrics.carryYards,
+                speed: self.metrics.ballSpeedMS,
+                launch: self.metrics.launchDeg,
+                apex: self.metrics.apexFeet
+            )
         }
     }
 
     func prepareVideoAnalysis(at url: URL) {
+        videoAnalysisTask?.cancel()
+        removeCurrentImportedVideo()
         self.currentVideoURL = url
         self.isVideoMode = true
         self.camera.stop()
@@ -352,30 +514,129 @@ class MeasurementViewModel: ObservableObject {
             guard let cgImage = cgImage, result == .succeeded else { return }
             let uiImage = UIImage(cgImage: cgImage)
             DispatchQueue.main.async {
-                self?.videoThumbnail = uiImage
-                self?.resetTracer()
-                self?.hintText = "動画内のボールをタップして解析開始"
-                self?.isTapEnabled = true
+                guard let self, self.currentVideoURL == url else { return }
+                self.videoThumbnail = uiImage
+                self.resetTracer()
+                self.hintText = "動画内のボールをタップして解析開始"
+                self.isTapEnabled = true
             }
         }
     }
 
-    private func getAverageColor(from pixelBuffer: CVPixelBuffer, in rectNormalized: CGRect) -> (r: Float, g: Float, b: Float)? {
+    func handleVideoImportFailure(_ message: String) {
+        hintText = message
+    }
+
+    private func removeCurrentImportedVideo() {
+        guard let urlToRemove = currentVideoURL else { return }
+        self.currentVideoURL = nil
+
+        // エクスポート処理中の動画はエクスポート完了時に削除する
+        guard !activeExportVideoURLs.contains(urlToRemove) else { return }
+
+        do {
+            try FileManager.default.removeItem(at: urlToRemove)
+        } catch CocoaError.fileNoSuchFile {
+            // 一時領域はOSが先に削除する場合がある。
+        } catch {
+            print("Imported video cleanup failed: \(error)")
+        }
+    }
+
+    static func cgImageOrientation(
+        from transform: CGAffineTransform
+    ) -> CGImagePropertyOrientation {
+        let lenU = hypot(transform.a, transform.b)
+        let lenV = hypot(transform.c, transform.d)
+        guard lenU > 0, lenV > 0 else { return .up }
+
+        let ux = Int((transform.a / lenU).rounded())
+        let uy = Int((transform.b / lenU).rounded())
+        let vx = Int((transform.c / lenV).rounded())
+        let vy = Int((transform.d / lenV).rounded())
+
+        switch (ux, uy, vx, vy) {
+        case (1, 0, 0, 1):
+            return .up
+        case (-1, 0, 0, -1):
+            return .down
+        case (0, 1, -1, 0):
+            return .right
+        case (0, -1, 1, 0):
+            return .left
+        case (-1, 0, 0, 1):
+            return .upMirrored
+        case (1, 0, 0, -1):
+            return .downMirrored
+        case (0, 1, 1, 0):
+            return .leftMirrored
+        case (0, -1, -1, 0):
+            return .rightMirrored
+        default:
+            return .up
+        }
+    }
+
+    static func rawBufferPoint(
+        fromVisionPoint visionPoint: CGPoint,
+        orientation: CGImagePropertyOrientation
+    ) -> CGPoint {
+        let dx = visionPoint.x
+        let dy = 1.0 - visionPoint.y
+
+        switch orientation {
+        case .up:
+            return CGPoint(x: dx, y: dy)
+        case .down:
+            return CGPoint(x: 1.0 - dx, y: 1.0 - dy)
+        case .right:
+            return CGPoint(x: dy, y: 1.0 - dx)
+        case .left:
+            return CGPoint(x: 1.0 - dy, y: dx)
+        case .upMirrored:
+            return CGPoint(x: 1.0 - dx, y: dy)
+        case .downMirrored:
+            return CGPoint(x: dx, y: 1.0 - dy)
+        case .leftMirrored:
+            return CGPoint(x: dy, y: dx)
+        case .rightMirrored:
+            return CGPoint(x: 1.0 - dy, y: 1.0 - dx)
+        }
+    }
+
+    private func getAverageColor(
+        from pixelBuffer: CVPixelBuffer,
+        in rectNormalized: CGRect,
+        orientation: CGImagePropertyOrientation = .up
+    ) -> (r: Float, g: Float, b: Float)? {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let heightReal = CVPixelBufferGetHeight(pixelBuffer)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        
-        let startX = max(0, Int(rectNormalized.minX * CGFloat(width)))
-        let startY = max(0, Int((1.0 - rectNormalized.maxY) * CGFloat(heightReal)))
-        let endX = min(width - 1, Int(rectNormalized.maxX * CGFloat(width)))
-        let endY = min(heightReal - 1, Int((1.0 - rectNormalized.minY) * CGFloat(heightReal)))
-        
+
+        let corner1 = Self.rawBufferPoint(
+            fromVisionPoint: CGPoint(x: rectNormalized.minX, y: rectNormalized.minY),
+            orientation: orientation
+        )
+        let corner2 = Self.rawBufferPoint(
+            fromVisionPoint: CGPoint(x: rectNormalized.maxX, y: rectNormalized.maxY),
+            orientation: orientation
+        )
+        let minRawX = min(corner1.x, corner2.x)
+        let maxRawX = max(corner1.x, corner2.x)
+        let minRawY = min(corner1.y, corner2.y)
+        let maxRawY = max(corner1.y, corner2.y)
+
+        let startX = max(0, Int(minRawX * CGFloat(width)))
+        let startY = max(0, Int(minRawY * CGFloat(heightReal)))
+        let endX = min(width - 1, Int(maxRawX * CGFloat(width)))
+        let endY = min(heightReal - 1, Int(maxRawY * CGFloat(heightReal)))
+
         guard startX < endX && startY < endY else { return nil }
         var sumR: Int = 0, sumG: Int = 0, sumB: Int = 0, count: Int = 0
-        
+
         for y in startY...endY {
             let rowData = baseAddress.advanced(by: y * bytesPerRow)
             for x in startX...endX {
@@ -397,27 +658,277 @@ class MeasurementViewModel: ObservableObject {
         return (diffR + diffG + diffB) / (255.0 * 3.0)
     }
 
+    private func detectFlightBall(
+        in pixelBuffer: CVPixelBuffer,
+        orientation: CGImagePropertyOrientation = .up,
+        searchBox: CGRect
+    ) -> CoreMLFlightDetection {
+        guard let golfBallDetector else {
+            return CoreMLFlightDetection(
+                candidate: nil,
+                diagnostics: ["🤖 CORE ML REJECTED reason:model-unavailable"]
+            )
+        }
+
+        let request = VNCoreMLRequest(model: golfBallDetector)
+        request.imageCropAndScaleOption = .scaleFill
+
+        do {
+            try VNImageRequestHandler(
+                cvPixelBuffer: pixelBuffer,
+                orientation: orientation
+            ).perform([request])
+        } catch {
+            print("❌ Core ML request failed: \(error)")
+            return CoreMLFlightDetection(
+                candidate: nil,
+                diagnostics: ["🤖 CORE ML REJECTED reason:request-failed"]
+            )
+        }
+
+        let acceptedSearchBox = searchBox
+            .insetBy(dx: -0.02, dy: -0.02)
+            .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+
+        let observations =
+            request.results as? [VNRecognizedObjectObservation] ?? []
+        var diagnostics: [String] = []
+        var candidates: [(box: CGRect, confidence: VNConfidence)] = []
+
+        if observations.isEmpty {
+            diagnostics.append("🤖 CORE ML RAW no-object-observations")
+        }
+
+        for observation in observations {
+            let labels = observation.labels.map {
+                "\($0.identifier):\(String(format: "%.3f", $0.confidence))"
+            }.joined(separator: ",")
+            let box = observation.boundingBox
+            let normalizedLabel = observation.labels.first?.identifier
+                .lowercased()
+                .replacingOccurrences(of: " ", with: "_")
+                .replacingOccurrences(of: "-", with: "_")
+            let golfBallLabel = observation.labels.first(where: {
+                $0.identifier.lowercased()
+                    .replacingOccurrences(of: " ", with: "_")
+                    .replacingOccurrences(of: "-", with: "_") == "golf_ball"
+            })
+
+            guard let golfBallLabel else {
+                diagnostics.append(
+                    "🤖 CORE ML REJECTED reason:label-mismatch " +
+                    "labels:[\(labels)] primary:\(normalizedLabel ?? "none")"
+                )
+                continue
+            }
+
+            guard golfBallLabel.confidence >= 0.25 else {
+                diagnostics.append(
+                    "🤖 CORE ML REJECTED reason:low-confidence " +
+                    "label:\(golfBallLabel.identifier) " +
+                    "confidence:\(golfBallLabel.confidence)"
+                )
+                continue
+            }
+
+            guard acceptedSearchBox.contains(
+                CGPoint(x: box.midX, y: box.midY)
+            ) else {
+                diagnostics.append(
+                    "🤖 CORE ML REJECTED reason:outside-search-box " +
+                    "label:\(golfBallLabel.identifier) " +
+                    "confidence:\(golfBallLabel.confidence) " +
+                    "x:\(box.midX) y:\(box.midY)"
+                )
+                continue
+            }
+
+            diagnostics.append(
+                "🤖 CORE ML RAW label:\(golfBallLabel.identifier) " +
+                "confidence:\(golfBallLabel.confidence) " +
+                "x:\(box.midX) y:\(box.midY) " +
+                "w:\(box.width) h:\(box.height)"
+            )
+            candidates.append((box, golfBallLabel.confidence))
+        }
+
+        return CoreMLFlightDetection(
+            candidate: candidates.max { $0.confidence < $1.confidence },
+            diagnostics: diagnostics
+        )
+    }
+
+    private func makeLumaFrame(
+        from pixelBuffer: CVPixelBuffer,
+        in rectNormalized: CGRect,
+        orientation: CGImagePropertyOrientation = .up,
+        width: Int = 96,
+        height: Int = 128
+    ) -> LumaFrame? {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+            return nil
+        }
+
+        let imageWidth = CVPixelBufferGetWidth(pixelBuffer)
+        let imageHeight = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let searchRect = rectNormalized.intersection(
+            CGRect(x: 0, y: 0, width: 1, height: 1)
+        )
+
+        guard searchRect.width > 0, searchRect.height > 0 else {
+            return nil
+        }
+
+        var values = [UInt8](repeating: 0, count: width * height)
+
+        for y in 0..<height {
+            let visionY =
+                searchRect.maxY -
+                (CGFloat(y) + 0.5) / CGFloat(height) * searchRect.height
+
+            for x in 0..<width {
+                let visionX =
+                    searchRect.minX +
+                    (CGFloat(x) + 0.5) / CGFloat(width) * searchRect.width
+                let rawPoint = Self.rawBufferPoint(
+                    fromVisionPoint: CGPoint(x: visionX, y: visionY),
+                    orientation: orientation
+                )
+                let sourceX = min(
+                    imageWidth - 1,
+                    max(0, Int(rawPoint.x * CGFloat(imageWidth)))
+                )
+                let sourceY = min(
+                    imageHeight - 1,
+                    max(0, Int(rawPoint.y * CGFloat(imageHeight)))
+                )
+                let row = baseAddress.advanced(by: sourceY * bytesPerRow)
+                let offset = sourceX * 4
+                let blue = Int(row.load(fromByteOffset: offset, as: UInt8.self))
+                let green = Int(
+                    row.load(fromByteOffset: offset + 1, as: UInt8.self)
+                )
+                let red = Int(
+                    row.load(fromByteOffset: offset + 2, as: UInt8.self)
+                )
+                values[y * width + x] = UInt8(
+                    (77 * red + 150 * green + 29 * blue) >> 8
+                )
+            }
+        }
+
+        return LumaFrame(width: width, height: height, values: values)
+    }
+
+    private func movingBlob(
+        comparedTo reference: LumaFrame,
+        current: LumaFrame,
+        in searchRect: CGRect
+    ) -> CGRect? {
+        guard reference.width == current.width,
+              reference.height == current.height else {
+            return nil
+        }
+
+        let width = current.width
+        let height = current.height
+        let minimumComponentPixels = 4
+        let maximumComponentPixels = 180
+        let differenceThreshold = 35
+        var visited = [Bool](repeating: false, count: current.values.count)
+        var bestComponent: (count: Int, minX: Int, maxX: Int, minY: Int, maxY: Int)?
+
+        for index in current.values.indices {
+            guard !visited[index],
+                  abs(Int(current.values[index]) - Int(reference.values[index])) >=
+                    differenceThreshold else {
+                continue
+            }
+
+            var queue = [index]
+            visited[index] = true
+            var queueIndex = 0
+            var count = 0
+            var minX = width
+            var maxX = 0
+            var minY = height
+            var maxY = 0
+
+            while queueIndex < queue.count {
+                let currentIndex = queue[queueIndex]
+                queueIndex += 1
+                let x = currentIndex % width
+                let y = currentIndex / width
+                count += 1
+                minX = min(minX, x)
+                maxX = max(maxX, x)
+                minY = min(minY, y)
+                maxY = max(maxY, y)
+
+                for neighbor in [
+                    (x - 1, y), (x + 1, y),
+                    (x, y - 1), (x, y + 1)
+                ] where neighbor.0 >= 0 && neighbor.0 < width &&
+                        neighbor.1 >= 0 && neighbor.1 < height {
+                    let neighborIndex = neighbor.1 * width + neighbor.0
+                    if !visited[neighborIndex],
+                       abs(
+                           Int(current.values[neighborIndex]) -
+                           Int(reference.values[neighborIndex])
+                       ) >= differenceThreshold {
+                        visited[neighborIndex] = true
+                        queue.append(neighborIndex)
+                    }
+                }
+            }
+
+            guard count >= minimumComponentPixels,
+                  count <= maximumComponentPixels else {
+                continue
+            }
+
+            if bestComponent == nil || count > bestComponent!.count {
+                bestComponent = (count, minX, maxX, minY, maxY)
+            }
+        }
+
+        guard let component = bestComponent else {
+            return nil
+        }
+
+        let paddingX = searchRect.width * 0.03
+        let paddingY = searchRect.height * 0.03
+        let rect = CGRect(
+            x: searchRect.minX +
+                CGFloat(component.minX) / CGFloat(width) * searchRect.width -
+                paddingX,
+            y: searchRect.maxY -
+                CGFloat(component.maxY + 1) / CGFloat(height) *
+                    searchRect.height -
+                paddingY,
+            width:
+                CGFloat(component.maxX - component.minX + 1) /
+                    CGFloat(width) * searchRect.width +
+                paddingX * 2,
+            height:
+                CGFloat(component.maxY - component.minY + 1) /
+                    CGFloat(height) * searchRect.height +
+                paddingY * 2
+        )
+
+        return rect.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+    }
+
     // =====================================================================
     // ★ 映像解析メインループ
     // =====================================================================
     private func runVideoAnalysisLoop(at url: URL) {
         let initialPoint = self.aimPointNormalized ?? CGPoint(x: 0.5, y: 0.72)
-        let boxWidth: CGFloat = 0.05
-        let boxHeight: CGFloat = 0.05
-        let rawVisionBBox = CGRect(
-            x: initialPoint.x - boxWidth / 2,
-            y: (1.0 - initialPoint.y) - boxHeight / 2,
-            width: boxWidth,
-            height: boxHeight
-        )
-        
-        let visionBBox = rawVisionBBox.intersection(
-            CGRect(x: 0, y: 0, width: 1, height: 1)
-        )
-        
-        var currentObservation: VNDetectedObjectObservation? = VNDetectedObjectObservation(boundingBox: visionBBox)
-        var sequenceHandler = VNSequenceRequestHandler()
-        
+
         var trackingFrameCount = 0
         var debugFrameCount = 0
         var firstTimestamp: Double? = nil
@@ -436,7 +947,98 @@ class MeasurementViewModel: ObservableObject {
         let requiredPostImpactValidPoints = 3
         
         var lastCenter = initialPoint
-        var recentPoints: [CGPoint] = []
+        var lastCenterPts = CMTime.invalid
+        var lastStationaryAtStartPts = CMTime.invalid
+        var recentSamples: [TimedTrackedPoint] = []
+
+        func buildInitialShotSamples(
+            startPt: CGPoint,
+            filterRate: CGFloat,
+            recentSamples: [TimedTrackedPoint],
+            terminalPoint: CGPoint,
+            terminalPts: CMTime,
+            lastStationaryPts: CMTime,
+            estimatedStep: CMTime,
+            firstTimestamp: Double?
+        ) -> (samples: [TimedTrackedPoint], shotTime: Double) {
+            var acceptedFlightSamples: [TimedTrackedPoint] = []
+            var firstAcceptedOriginalIndex: Int? = nil
+            var lastRawPt = startPt
+
+            for (idx, sample) in recentSamples.enumerated() {
+                let pt = sample.point
+                let dy = lastRawPt.y - pt.y
+                let dx = abs(pt.x - lastRawPt.x)
+                if dy > 0.002 && pt.y >= terminalPoint.y && dx < dy * 5.0 {
+                    if firstAcceptedOriginalIndex == nil {
+                        firstAcceptedOriginalIndex = idx
+                    }
+                    let filtered = CGPoint(
+                        x: startPt.x + (pt.x - startPt.x) * filterRate,
+                        y: pt.y
+                    )
+                    acceptedFlightSamples.append(
+                        TimedTrackedPoint(
+                            point: filtered,
+                            presentationTime: sample.presentationTime
+                        )
+                    )
+                    lastRawPt = pt
+                }
+            }
+
+            if terminalPts.isValid {
+                let finalDy = lastRawPt.y - terminalPoint.y
+                let finalDx = abs(terminalPoint.x - lastRawPt.x)
+                if finalDy > 0.002 && finalDx < finalDy * 5.0 {
+                    let filtered = CGPoint(
+                        x: startPt.x + (terminalPoint.x - startPt.x) * filterRate,
+                        y: terminalPoint.y
+                    )
+                    acceptedFlightSamples.append(
+                        TimedTrackedPoint(
+                            point: filtered,
+                            presentationTime: terminalPts
+                        )
+                    )
+                }
+            }
+
+            let firstFlightPts =
+                acceptedFlightSamples.first?.presentationTime ??
+                (terminalPts.isValid ? terminalPts : .zero)
+
+            var startSamplePts: CMTime? = nil
+            if let firstIdx = firstAcceptedOriginalIndex, firstIdx > 0 {
+                let prevPts = recentSamples[firstIdx - 1].presentationTime
+                let dt = CMTimeGetSeconds(CMTimeSubtract(firstFlightPts, prevPts))
+                if dt >= 0.001 && dt <= 0.12 {
+                    startSamplePts = prevPts
+                }
+            }
+            if startSamplePts == nil, lastStationaryPts.isValid {
+                let dt = CMTimeGetSeconds(CMTimeSubtract(firstFlightPts, lastStationaryPts))
+                if dt >= 0.001 && dt <= 0.12 {
+                    startSamplePts = lastStationaryPts
+                }
+            }
+            let resolvedStartPts =
+                startSamplePts ??
+                CMTimeSubtract(firstFlightPts, estimatedStep)
+
+            var allSamples: [TimedTrackedPoint] = [
+                TimedTrackedPoint(
+                    point: startPt,
+                    presentationTime: resolvedStartPts
+                )
+            ]
+            allSamples.append(contentsOf: acceptedFlightSamples)
+
+            let startSecs = CMTimeGetSeconds(resolvedStartPts)
+            let baseSecs = firstTimestamp ?? startSecs
+            let resolvedShotTime = max(0.0, startSecs - baseSecs)
+            return (allSamples, resolvedShotTime)
+        }
         
         var initialVisionBBox: CGRect? = nil
         var initialBallColor: (r: Float, g: Float, b: Float)? = nil
@@ -456,27 +1058,97 @@ class MeasurementViewModel: ObservableObject {
         // 原点の色だけが大きく変化したフレーム数
         var consecutiveImpactDisappearFrames = 0
 
+        var originChangeStartedAt: Double?
+        var frozenAwayStartedAt: Double?
+        var launchCandidateStartedAt: Double?
+
         // Rescueを許可する最低条件
         let requiredOriginChangedFrames = 3
         let requiredUpwardMoveFrames = 3
+        let analysisFrameInterval = CMTime(value: 1, timescale: 30)
+        let requiredOriginChangeDuration = 0.06
+        let maximumLaunchCandidateAge = 0.25
+        let requiredFrozenAwayDuration = 0.10
+        let impactBurstDuration = CMTime(value: 3, timescale: 10)
         
-        Task {
+        videoAnalysisTask?.cancel()
+        videoAnalysisTask = Task { [weak self] in
+            guard let self else { return }
             let asset = AVURLAsset(url: url)
             do {
                 let tracks = try await asset.loadTracks(withMediaType: .video)
                 guard let videoTrack = tracks.first else { return }
+                let naturalSize = try await videoTrack.load(.naturalSize)
+                let preferredTransform = try await videoTrack.load(.preferredTransform)
+                let nominalFPS = Double(try await videoTrack.load(.nominalFrameRate))
+                let effectiveNominalFPS = nominalFPS > 1.0 ? nominalFPS : 30.0
+                await MainActor.run {
+                    self.activeVideoNominalFPS = effectiveNominalFPS
+                }
+                let estimatedFrameStep = CMTime(
+                    seconds: 1.0 / effectiveNominalFPS,
+                    preferredTimescale: 600
+                )
+                let videoOrientation = Self.cgImageOrientation(from: preferredTransform)
+                let transformedRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
+                let orientedSize = CGSize(
+                    width: abs(transformedRect.width),
+                    height: abs(transformedRect.height)
+                )
+
+                let boxWidth: CGFloat = orientedSize.height > orientedSize.width ? 0.06 : 0.05
+                let boxHeight: CGFloat = orientedSize.height > orientedSize.width
+                    ? boxWidth * (orientedSize.width / max(orientedSize.height, 1.0))
+                    : 0.05
+                let rawVisionBBox = CGRect(
+                    x: initialPoint.x - boxWidth / 2,
+                    y: (1.0 - initialPoint.y) - boxHeight / 2,
+                    width: boxWidth,
+                    height: boxHeight
+                )
+                let visionBBox = rawVisionBBox.intersection(
+                    CGRect(x: 0, y: 0, width: 1, height: 1)
+                )
+
+                var currentObservation: VNDetectedObjectObservation? = VNDetectedObjectObservation(boundingBox: visionBBox)
+                var sequenceHandler = VNSequenceRequestHandler()
+                let maximumBallBoxWidth = visionBBox.width * 2.5
+                let maximumBallBoxHeight = max(visionBBox.height * 2.5, 0.125)
+                let flightSearchBox = CGRect(
+                    x: visionBBox.midX - 0.07,
+                    y: visionBBox.maxY + 0.01,
+                    width: 0.14,
+                    height: 0.18
+                ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+
                 let reader = try AVAssetReader(asset: asset)
                 let outputSettings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
                 let trackOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: outputSettings)
                 reader.add(trackOutput)
                 if !reader.startReading() { return }
                 
-                print("\n================== 動画解析開始 ==================")
+                print("\n================== 動画解析開始 (orientation: \(videoOrientation.rawValue)) ==================")
+                var lastVisionTimestamp = CMTime.invalid
+                var impactBurstUntil = CMTime.invalid
+                var canTriggerOriginBurst = true
+                var isFlightSearchActive = false
+                var flightReferenceFrame: LumaFrame?
+                var flightCandidateBox: CGRect?
+                var pendingFlightCandidate: (
+                    box: CGRect,
+                    timestamp: CMTime
+                )?
+                var lastCoreMLDiagnosticTimestamp = CMTime.invalid
                 
                 while reader.status == .reading {
+                    guard !Task.isCancelled else {
+                        reader.cancelReading()
+                        break
+                    }
                     var observationResult: VNDetectedObjectObservation? = nil
                     var currentPts: CMTime? = nil
                     var isBufferValid = false
+                    var shouldProcessFrame = false
                     var originColorDiff: Float = 0.0
                     var trackerColorDiff: Float = 0.0
                     
@@ -484,7 +1156,34 @@ class MeasurementViewModel: ObservableObject {
                         if let sampleBuffer = trackOutput.copyNextSampleBuffer() {
                             isBufferValid = true
                             currentPts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                            if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+                            if let presentationTime = currentPts,
+                               (impactBurstUntil.isValid &&
+                                CMTimeCompare(
+                                    presentationTime,
+                                    impactBurstUntil
+                                ) <= 0) ||
+                                lastVisionTimestamp == .invalid ||
+                                CMTimeCompare(
+                                    CMTimeSubtract(
+                                        presentationTime,
+                                        lastVisionTimestamp
+                                    ),
+                                    analysisFrameInterval
+                                ) >= 0 {
+                                shouldProcessFrame = true
+                                lastVisionTimestamp = presentationTime
+                            }
+                            if shouldProcessFrame,
+                               let presentationTime = currentPts,
+                               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+                                if flightReferenceFrame == nil {
+                                    flightReferenceFrame = self.makeLumaFrame(
+                                        from: pixelBuffer,
+                                        in: flightSearchBox,
+                                        orientation: videoOrientation
+                                    )
+                                }
+
                                 if let obs = currentObservation {
                                     let request = VNTrackObjectRequest(detectedObjectObservation: obs)
                                     request.trackingLevel = .accurate
@@ -492,7 +1191,7 @@ class MeasurementViewModel: ObservableObject {
                                         try sequenceHandler.perform(
                                             [request],
                                             on: pixelBuffer,
-                                            orientation: .up
+                                            orientation: videoOrientation
                                         )
 
                                         observationResult =
@@ -510,24 +1209,239 @@ class MeasurementViewModel: ObservableObject {
                                 
                                 if initialVisionBBox == nil {
                                     initialVisionBBox = visionBBox
-                                    initialBallColor = self.getAverageColor(from: pixelBuffer, in: visionBBox)
+                                    initialBallColor = self.getAverageColor(
+                                        from: pixelBuffer,
+                                        in: visionBBox,
+                                        orientation: videoOrientation
+                                    )
                                 }
                                 if let initBox = initialVisionBBox, let refColor = initialBallColor {
-                                    if let currOriginColor = self.getAverageColor(from: pixelBuffer, in: initBox) {
+                                    if let currOriginColor = self.getAverageColor(
+                                        from: pixelBuffer,
+                                        in: initBox,
+                                        orientation: videoOrientation
+                                    ) {
                                         originColorDiff = self.calculateColorDifference(color1: currOriginColor, color2: refColor)
                                     }
                                 }
                                 if let result = observationResult {
-                                    if let currTrackerColor = self.getAverageColor(from: pixelBuffer, in: result.boundingBox) {
+                                    if let currTrackerColor = self.getAverageColor(
+                                        from: pixelBuffer,
+                                        in: result.boundingBox,
+                                        orientation: videoOrientation
+                                    ) {
                                         if let prevColor = previousTrackerColor { trackerColorDiff = self.calculateColorDifference(color1: currTrackerColor, color2: prevColor) }
                                         previousTrackerColor = currTrackerColor
                                     }
+                                }
+
+                                if originColorDiff < 0.007 {
+                                    canTriggerOriginBurst = true
+                                }
+
+                                let isImpactBurstActiveBeforeTrigger =
+                                    impactBurstUntil.isValid &&
+                                    CMTimeCompare(
+                                        presentationTime,
+                                        impactBurstUntil
+                                    ) <= 0
+
+                                let shouldTriggerOriginBurst =
+                                    canTriggerOriginBurst &&
+                                    originColorDiff >= 0.010
+                                let shouldTriggerTrackerBurst =
+                                    trackerColorDiff >= 0.08
+
+                                if (shouldTriggerOriginBurst ||
+                                    shouldTriggerTrackerBurst) &&
+                                    !isImpactBurstActiveBeforeTrigger {
+                                    if shouldTriggerOriginBurst {
+                                        canTriggerOriginBurst = false
+                                    }
+                                    impactBurstUntil = CMTimeAdd(
+                                        presentationTime,
+                                        impactBurstDuration
+                                    )
+                                    isFlightSearchActive = true
+                                    flightCandidateBox = nil
+                                    pendingFlightCandidate = nil
+                                }
+
+                                let isImpactBurstActive =
+                                    impactBurstUntil.isValid &&
+                                    CMTimeCompare(
+                                        presentationTime,
+                                        impactBurstUntil
+                                    ) <= 0
+
+                                var proposedFlightCandidate: (
+                                    box: CGRect,
+                                    source: String,
+                                    confidence: VNConfidence?
+                                )?
+
+                                if isImpactBurstActive,
+                                   isFlightSearchActive,
+                                   flightCandidateBox == nil {
+                                    let coreMLDetection = self.detectFlightBall(
+                                        in: pixelBuffer,
+                                        orientation: videoOrientation,
+                                        searchBox: flightSearchBox
+                                    )
+
+                                    #if DEBUG
+                                    if lastCoreMLDiagnosticTimestamp == .invalid ||
+                                        CMTimeCompare(
+                                            CMTimeSubtract(
+                                                presentationTime,
+                                                lastCoreMLDiagnosticTimestamp
+                                            ),
+                                            CMTime(value: 1, timescale: 10)
+                                        ) >= 0 {
+                                        coreMLDetection.diagnostics.forEach {
+                                            print($0)
+                                        }
+                                        lastCoreMLDiagnosticTimestamp =
+                                            presentationTime
+                                    }
+                                    #endif
+
+                                    if let coreMLCandidate =
+                                        coreMLDetection.candidate {
+                                        proposedFlightCandidate = (
+                                            coreMLCandidate.box,
+                                            "CORE ML",
+                                            coreMLCandidate.confidence
+                                        )
+                                    } else if let reference = flightReferenceFrame,
+                                              let current = self.makeLumaFrame(
+                                                from: pixelBuffer,
+                                                in: flightSearchBox,
+                                                orientation: videoOrientation
+                                              ),
+                                              let motionCandidate = self.movingBlob(
+                                                comparedTo: reference,
+                                                current: current,
+                                                in: flightSearchBox
+                                              ) {
+                                        proposedFlightCandidate = (
+                                            motionCandidate,
+                                            "DIFF",
+                                            nil
+                                        )
+                                    }
+                                }
+
+                                if let candidate = proposedFlightCandidate {
+                                    let hasValidatedUpwardMotion: Bool
+                                    if let pending = pendingFlightCandidate {
+                                        let verticalProgress =
+                                            candidate.box.midY - pending.box.midY
+                                        let horizontalMovement = abs(
+                                            candidate.box.midX - pending.box.midX
+                                        )
+                                        let elapsedTime = CMTimeGetSeconds(
+                                            CMTimeSubtract(
+                                                presentationTime,
+                                                pending.timestamp
+                                            )
+                                        )
+                                        hasValidatedUpwardMotion =
+                                            verticalProgress >= 0.006 &&
+                                            verticalProgress <= 0.09 &&
+                                            horizontalMovement <= 0.05 &&
+                                            elapsedTime <= 0.10
+                                    } else {
+                                        hasValidatedUpwardMotion = false
+                                    }
+
+                                    if hasValidatedUpwardMotion {
+                                        flightCandidateBox = candidate.box
+                                        currentObservation =
+                                            VNDetectedObjectObservation(
+                                                boundingBox: candidate.box
+                                            )
+                                        sequenceHandler =
+                                            VNSequenceRequestHandler()
+                                        previousTrackerColor = nil
+                                        observationResult = nil
+                                        pendingFlightCandidate = nil
+
+                                        #if DEBUG
+                                        print(
+                                            "🔎 FLIGHT \(candidate.source) CONFIRMED " +
+                                            "x:\(candidate.box.midX) " +
+                                            "y:\(candidate.box.midY) " +
+                                            "w:\(candidate.box.width) " +
+                                            "h:\(candidate.box.height) " +
+                                            "confidence:\(candidate.confidence ?? 0)"
+                                        )
+                                        #endif
+                                    } else {
+                                        pendingFlightCandidate = (
+                                            box: candidate.box,
+                                            timestamp: presentationTime
+                                        )
+
+                                        #if DEBUG
+                                        print(
+                                            "🔎 FLIGHT \(candidate.source) PENDING " +
+                                            "x:\(candidate.box.midX) " +
+                                            "y:\(candidate.box.midY) " +
+                                            "confidence:\(candidate.confidence ?? 0)"
+                                        )
+                                        #endif
+                                    }
+                                } else if !isImpactBurstActive {
+                                    pendingFlightCandidate = nil
+                                }
+
+                                if let result = observationResult,
+                                   (result.boundingBox.width >
+                                        maximumBallBoxWidth ||
+                                    result.boundingBox.height >
+                                        maximumBallBoxHeight) {
+                                    observationResult = nil
+                                    let isImpactBurstActive =
+                                        impactBurstUntil.isValid &&
+                                        CMTimeCompare(
+                                            presentationTime,
+                                            impactBurstUntil
+                                        ) <= 0
+                                    currentObservation =
+                                        VNDetectedObjectObservation(
+                                            boundingBox: isImpactBurstActive
+                                                ? flightSearchBox
+                                                : visionBBox
+                                        )
+                                    sequenceHandler =
+                                        VNSequenceRequestHandler()
+                                    previousTrackerColor = nil
+                                    isFlightSearchActive =
+                                        isImpactBurstActive
+                                    flightCandidateBox = nil
+                                    pendingFlightCandidate = nil
+
+                                    if !isImpactBurstActive {
+                                        consecutiveOriginChangedFrames = 0
+                                        consecutiveUpwardMoveFrames = 0
+                                        consecutiveFrozenAwayFrames = 0
+                                        consecutiveImpactDisappearFrames = 0
+                                        originChangeStartedAt = nil
+                                        frozenAwayStartedAt = nil
+                                        launchCandidateStartedAt = nil
+                                    }
+                                } else if observationResult != nil {
+                                    isFlightSearchActive = false
+                                    flightCandidateBox = nil
+                                    pendingFlightCandidate = nil
                                 }
                             }
                         }
                     }
                     
                     if !isBufferValid { break }
+                    guard shouldProcessFrame else { continue }
                     guard let pts = currentPts else { continue }
                     
                     debugFrameCount += 1
@@ -607,7 +1521,9 @@ class MeasurementViewModel: ObservableObject {
                         var shouldResetTracker = false
                         
                         await MainActor.run {
-                            self.debugBoundingBoxNormalized = CGRect(x: center.x - result.boundingBox.width/2, y: center.y - result.boundingBox.height/2, width: result.boundingBox.width, height: result.boundingBox.height)
+                            if debugFrameCount.isMultiple(of: 2) {
+                                self.debugBoundingBoxNormalized = CGRect(x: center.x - result.boundingBox.width/2, y: center.y - result.boundingBox.height/2, width: result.boundingBox.width, height: result.boundingBox.height)
+                            }
                             
                             if self.phase == .armed {
                                 let startPt = self.lockedBallCenter ?? initialPoint
@@ -615,6 +1531,38 @@ class MeasurementViewModel: ObservableObject {
                                 let dyFromLast = center.y - lastCenter.y
                                 let dyUpwardFromLast = lastCenter.y - center.y
                                 let dxFromStart = center.x - startPt.x
+
+                                if originColorDiff >= 0.010 {
+                                    if originChangeStartedAt == nil {
+                                        originChangeStartedAt = relativeTime
+                                    }
+                                } else {
+                                    originChangeStartedAt = nil
+                                }
+
+                                let isVerticalLaunchCandidate =
+                                    dyFromStart >= 0.024 &&
+                                    abs(dxFromStart) <
+                                        max(dyFromStart * 2.5, 0.03)
+
+                                if isVerticalLaunchCandidate {
+                                    if launchCandidateStartedAt == nil {
+                                        launchCandidateStartedAt = relativeTime
+                                    }
+                                } else if let startedAt = launchCandidateStartedAt,
+                                          relativeTime - startedAt >
+                                            maximumLaunchCandidateAge {
+                                    launchCandidateStartedAt = nil
+                                }
+
+                                let hasPendingLaunchCandidate: Bool
+                                if let launchCandidateStartedAt {
+                                    hasPendingLaunchCandidate =
+                                        relativeTime - launchCandidateStartedAt <=
+                                        maximumLaunchCandidateAge
+                                } else {
+                                    hasPendingLaunchCandidate = false
+                                }
                                 
                                 let movementFromLast = hypot(
                                     center.x - lastCenter.x,
@@ -625,18 +1573,29 @@ class MeasurementViewModel: ObservableObject {
                                     center.x - startPt.x,
                                     center.y - startPt.y
                                 )
+                                if distanceFromStart < 0.008 {
+                                    lastStationaryAtStartPts = pts
+                                }
 
                                 // 開始位置から離れている状態で、ほぼ動かない場合を数える
                                 if distanceFromStart > 0.025 &&
                                     movementFromLast < 0.001 {
 
                                     consecutiveFrozenAwayFrames += 1
+                                    if frozenAwayStartedAt == nil {
+                                        frozenAwayStartedAt = relativeTime
+                                    }
                                 } else {
                                     consecutiveFrozenAwayFrames = 0
+                                    frozenAwayStartedAt = nil
                                 }
 
                                 let isTrackerFrozenAwayFromStart =
-                                    consecutiveFrozenAwayFrames >= 3
+                                    !hasPendingLaunchCandidate &&
+                                    frozenAwayStartedAt.map {
+                                        relativeTime - $0 >=
+                                            requiredFrozenAwayDuration
+                                    } ?? false
                                 
                                 if isTrackerFrozenAwayFromStart {
                                     print(
@@ -718,7 +1677,14 @@ class MeasurementViewModel: ObservableObject {
                                 if isAnomalyMove || isColorChanged {
                                     let dyFromStartAtLast = startPt.y - lastCenter.y
                                     var stationaryFramesAtLastCenter = 0
-                                    for pt in recentPoints.reversed() { if hypot(pt.x - lastCenter.x, pt.y - lastCenter.y) < 0.005 { stationaryFramesAtLastCenter += 1 } else { break } }
+                                    for sample in recentSamples.reversed() {
+                                        let pt = sample.point
+                                        if hypot(pt.x - lastCenter.x, pt.y - lastCenter.y) < 0.005 {
+                                            stationaryFramesAtLastCenter += 1
+                                        } else {
+                                            break
+                                        }
+                                    }
                                     let distFromStartAtLast = hypot(lastCenter.x - startPt.x, startPt.y - lastCenter.y)
                                     let isSuspiciousStationary = (distFromStartAtLast > 0.005) && (stationaryFramesAtLastCenter >= 5)
                                     
@@ -737,7 +1703,8 @@ class MeasurementViewModel: ObservableObject {
                                     requiredUpwardMoveFrames
                                     
                                     let hasUsableUpwardPoint =
-                                    recentPoints.contains { point in
+                                    recentSamples.contains { sample in
+                                        let point = sample.point
                                         let upwardDistance =
                                         startPt.y - point.y
                                         
@@ -766,6 +1733,8 @@ class MeasurementViewModel: ObservableObject {
                                         isSuspiciousStationary: \(isSuspiciousStationary)
                                         originFrames: \(consecutiveOriginChangedFrames)
                                         upwardFrames: \(consecutiveUpwardMoveFrames)
+                                        originChangeDuration: \(originChangeStartedAt.map { relativeTime - $0 } ?? 0)
+                                        launchCandidateAge: \(launchCandidateStartedAt.map { relativeTime - $0 } ?? 0)
                                         dyFromStart: \(dyFromStart)
                                         dyFromStartAtLast: \(dyFromStartAtLast)
                                         dyFromLast: \(dyFromLast)
@@ -804,22 +1773,20 @@ class MeasurementViewModel: ObservableObject {
                                         
                                         self.phase = .shotTracking
                                         self.hintText = "ショット検知！弾道をシミュレーション中..."
-                                        self.tracerPointsNormalized.removeAll()
-                                        self.tracerPointsNormalized.append(startPt)
-                                        let filterRate = self.selectedClub == "Toy/Indoor" ? 0.2 : 0.3
-                                        var lastRawPt = startPt
-                                        for pt in recentPoints {
-                                            let dy = lastRawPt.y - pt.y
-                                            let dx = abs(pt.x - lastRawPt.x)
-                                            if dy > 0.002 && pt.y >= lastCenter.y && dx < dy * 5.0 {
-                                                self.tracerPointsNormalized.append(CGPoint(x: startPt.x + (pt.x - startPt.x) * filterRate, y: pt.y))
-                                                lastRawPt = pt
-                                            }
-                                        }
-                                        let finalDy = lastRawPt.y - lastCenter.y
-                                        let finalDx = abs(lastCenter.x - lastRawPt.x)
-                                        if finalDy > 0.002 && finalDx < finalDy * 5.0 { self.tracerPointsNormalized.append(CGPoint(x: startPt.x + (lastCenter.x - startPt.x) * filterRate, y: lastCenter.y)) }
-                                        self.videoShotTime = relativeTime - 0.05
+                                        let filterRate: CGFloat = self.selectedClub == "Toy/Indoor" ? 0.2 : 0.3
+                                        let initialShot = buildInitialShotSamples(
+                                            startPt: startPt,
+                                            filterRate: filterRate,
+                                            recentSamples: recentSamples,
+                                            terminalPoint: lastCenter,
+                                            terminalPts: lastCenterPts,
+                                            lastStationaryPts: lastStationaryAtStartPts,
+                                            estimatedStep: estimatedFrameStep,
+                                            firstTimestamp: firstTimestamp
+                                        )
+                                        self.tracerPointsNormalized = initialShot.samples.map(\.point)
+                                        self.liveTrackedSamples = initialShot.samples
+                                        self.videoShotTime = initialShot.shotTime
                                         
                                         trackingFrameCount = 0
                                         invalidTrackingFrames = 0
@@ -838,22 +1805,34 @@ class MeasurementViewModel: ObservableObject {
                                             clearlyInvalidMovement
                                     }
                                 } else {
-                                    recentPoints.append(center)
-                                    if recentPoints.count > 15 { recentPoints.removeFirst() }
+                                    recentSamples.append(
+                                        TimedTrackedPoint(
+                                            point: center,
+                                            presentationTime: pts
+                                        )
+                                    )
+                                    if recentSamples.count > 15 { recentSamples.removeFirst() }
                                     
                                     if dyFromStart > 0.024 {
                                         let isCurrentlyMovingUp = dyUpwardFromLast > 0.005
                                         let isVerticalDominant = abs(dxFromStart) < dyFromStart * 2.5
                                         var framesSinceMoved = 0
-                                        for pt in recentPoints.reversed() { if (startPt.y - pt.y) > 0.01 { framesSinceMoved += 1 } else { break } }
+                                        for sample in recentSamples.reversed() {
+                                            if (startPt.y - sample.point.y) > 0.01 {
+                                                framesSinceMoved += 1
+                                            } else {
+                                                break
+                                            }
+                                        }
                                         
                                         let isBallMissing =
-                                        consecutiveOriginChangedFrames >=
-                                        requiredOriginChangedFrames
+                                        originChangeStartedAt.map {
+                                            relativeTime - $0 >=
+                                                requiredOriginChangeDuration
+                                        } ?? false
                                         
-                                        let isFastMove =
-                                        framesSinceMoved > 0 &&
-                                        framesSinceMoved <= 3
+                                        let hasRecentLaunchCandidate =
+                                        hasPendingLaunchCandidate
                                         
                                         let hasEnoughUpwardDisplacement =
                                         dyFromStart >= 0.024
@@ -867,7 +1846,7 @@ class MeasurementViewModel: ObservableObject {
                                             🧪 NORMAL CANDIDATE
                                             time: \(relativeTime)
                                             isBallMissing: \(isBallMissing)
-                                            isFastMove: \(isFastMove)
+                                            hasRecentLaunchCandidate: \(hasRecentLaunchCandidate)
                                             hasEnoughUpwardDisplacement: \(hasEnoughUpwardDisplacement)
                                             hasConsecutiveUpwardMovement: \(hasConsecutiveUpwardMovement)
                                             isCurrentlyMovingUp: \(isCurrentlyMovingUp)
@@ -884,10 +1863,9 @@ class MeasurementViewModel: ObservableObject {
                                         )
                                         
                                         if isBallMissing &&
-                                            isFastMove &&
+                                            hasRecentLaunchCandidate &&
                                             hasEnoughUpwardDisplacement &&
                                             hasConsecutiveUpwardMovement &&
-                                            isCurrentlyMovingUp &&
                                             isVerticalDominant &&
                                             !isTrackerFrozenAwayFromStart {
                                             
@@ -906,24 +1884,20 @@ class MeasurementViewModel: ObservableObject {
                                             self.phase = .shotTracking
                                             
                                             self.hintText = "ショット検知！弾道をシミュレーション中..."
-                                            self.tracerPointsNormalized.removeAll()
-                                            self.tracerPointsNormalized.append(startPt)
-                                            let filterRate = self.selectedClub == "Toy/Indoor" ? 0.2 : 0.3
-                                            var lastRawPt = startPt
-                                            for pt in recentPoints {
-                                                let dy = lastRawPt.y - pt.y
-                                                let dx = abs(pt.x - lastRawPt.x)
-                                                if dy > 0.002 && pt.y >= center.y && dx < dy * 5.0 {
-                                                    self.tracerPointsNormalized.append(CGPoint(x: startPt.x + (pt.x - startPt.x) * filterRate, y: pt.y))
-                                                    lastRawPt = pt
-                                                }
-                                            }
-                                            let finalDy = lastRawPt.y - center.y
-                                            let finalDx = abs(center.x - lastRawPt.x)
-                                            if finalDy > 0.002 && finalDx < finalDy * 5.0 { self.tracerPointsNormalized.append(CGPoint(x: startPt.x + (center.x - startPt.x) * filterRate, y: center.y)) }
-                                            self.videoShotTime =
-                                            relativeTime -
-                                            (Double(framesSinceMoved) / 60.0)
+                                            let filterRate: CGFloat = self.selectedClub == "Toy/Indoor" ? 0.2 : 0.3
+                                            let initialShot = buildInitialShotSamples(
+                                                startPt: startPt,
+                                                filterRate: filterRate,
+                                                recentSamples: recentSamples,
+                                                terminalPoint: center,
+                                                terminalPts: pts,
+                                                lastStationaryPts: lastStationaryAtStartPts,
+                                                estimatedStep: estimatedFrameStep,
+                                                firstTimestamp: firstTimestamp
+                                            )
+                                            self.tracerPointsNormalized = initialShot.samples.map(\.point)
+                                            self.liveTrackedSamples = initialShot.samples
+                                            self.videoShotTime = initialShot.shotTime
                                             
                                             trackingFrameCount = 0
                                             invalidTrackingFrames = 0
@@ -1026,6 +2000,12 @@ class MeasurementViewModel: ObservableObject {
                                             self.tracerPointsNormalized.append(
                                                 filteredCenter
                                             )
+                                            self.liveTrackedSamples.append(
+                                                TimedTrackedPoint(
+                                                    point: filteredCenter,
+                                                    presentationTime: pts
+                                                )
+                                            )
                                             
                                             postImpactValidPointCount += 1
                                             didAppendPostImpactPoint = true
@@ -1041,6 +2021,12 @@ class MeasurementViewModel: ObservableObject {
                                     } else {
                                         self.tracerPointsNormalized.append(
                                             filteredCenter
+                                        )
+                                        self.liveTrackedSamples.append(
+                                            TimedTrackedPoint(
+                                                point: filteredCenter,
+                                                presentationTime: pts
+                                            )
                                         )
                                         
                                         postImpactValidPointCount += 1
@@ -1104,7 +2090,9 @@ class MeasurementViewModel: ObservableObject {
                                 )
 
                             lastCenter = initialPoint
-                            recentPoints.removeAll()
+                            lastCenterPts = .invalid
+                            lastStationaryAtStartPts = .invalid
+                            recentSamples.removeAll()
 
                             sequenceHandler =
                                 VNSequenceRequestHandler()
@@ -1116,6 +2104,9 @@ class MeasurementViewModel: ObservableObject {
                             consecutiveUpwardMoveFrames = 0
                             consecutiveFrozenAwayFrames = 0
                             consecutiveImpactDisappearFrames = 0
+                            originChangeStartedAt = nil
+                            frozenAwayStartedAt = nil
+                            launchCandidateStartedAt = nil
                         } else {
                             if self.phase == .shotTracking &&
                                 shouldFinishPostImpactTracking {
@@ -1164,12 +2155,41 @@ class MeasurementViewModel: ObservableObject {
                                 }
                                 
                             } else if self.phase == .armed {
-                                currentObservation = result
+                                let isImpactBurstActive =
+                                    impactBurstUntil.isValid &&
+                                    CMTimeCompare(
+                                        pts,
+                                        impactBurstUntil
+                                    ) <= 0
+
+                                if isImpactBurstActive {
+                                    let expandedBox = result.boundingBox
+                                        .insetBy(dx: -0.05, dy: -0.08)
+                                        .intersection(
+                                            CGRect(
+                                                x: 0,
+                                                y: 0,
+                                                width: 1,
+                                                height: 1
+                                            )
+                                        )
+
+                                    currentObservation =
+                                        expandedBox.width > 0 &&
+                                        expandedBox.height > 0
+                                        ? VNDetectedObjectObservation(
+                                            boundingBox: expandedBox
+                                        )
+                                        : result
+                                } else {
+                                    currentObservation = result
+                                }
                                 
                             } else {
                                 currentObservation = nil
                             }
                             lastCenter = center
+                            lastCenterPts = pts
                         }
                         
                     } else {
@@ -1198,7 +2218,14 @@ class MeasurementViewModel: ObservableObject {
                                 
                                 var stationaryFramesAtLastCenter = 0
                                 
-                                for pt in recentPoints.reversed() { if hypot(pt.x - lastCenter.x, pt.y - lastCenter.y) < 0.005 { stationaryFramesAtLastCenter += 1 } else { break } }
+                                for sample in recentSamples.reversed() {
+                                    let pt = sample.point
+                                    if hypot(pt.x - lastCenter.x, pt.y - lastCenter.y) < 0.005 {
+                                        stationaryFramesAtLastCenter += 1
+                                    } else {
+                                        break
+                                    }
+                                }
                                 let distFromStart = hypot(lastCenter.x - startPt.x, startPt.y - lastCenter.y)
                                 let isSuspiciousStationary = (distFromStart > 0.005) && (stationaryFramesAtLastCenter >= 5)
                                 
@@ -1217,7 +2244,8 @@ class MeasurementViewModel: ObservableObject {
                                 requiredUpwardMoveFrames
                                 
                                 let hasUsableFlightPoint =
-                                recentPoints.contains { point in
+                                recentSamples.contains { sample in
+                                    let point = sample.point
                                     let upwardDistance =
                                     startPt.y - point.y
                                     
@@ -1246,7 +2274,7 @@ class MeasurementViewModel: ObservableObject {
                                         upwardFrames: \(consecutiveUpwardMoveFrames)
                                         dyFromStart: \(dyFromStart)
                                         originDiff: \(originColorDiff)
-                                        recentPointCount: \(recentPoints.count)
+                                        recentPointCount: \(recentSamples.count)
                                         lastCenterX: \(lastCenter.x)
                                         lastCenterY: \(lastCenter.y)
                                         """
@@ -1256,61 +2284,23 @@ class MeasurementViewModel: ObservableObject {
                                     self.hintText =
                                     "ショット検知！弾道をシミュレーション中..."
                                     
-                                    self.tracerPointsNormalized.removeAll()
-                                    self.tracerPointsNormalized.append(startPt)
-                                    
                                     let filterRate: CGFloat =
-                                    self.selectedClub == "Toy/Indoor"
-                                    ? 0.2
-                                    : 0.3
-                                    
-                                    var lastRawPt = startPt
-                                    
-                                    for point in recentPoints {
-                                        let dy =
-                                        lastRawPt.y - point.y
-                                        
-                                        let dx =
-                                        abs(point.x - lastRawPt.x)
-                                        
-                                        if dy > 0.002 &&
-                                            point.y >= lastCenter.y &&
-                                            dx < dy * 5.0 {
-                                            
-                                            self.tracerPointsNormalized.append(
-                                                CGPoint(
-                                                    x: startPt.x +
-                                                    (point.x - startPt.x) *
-                                                    filterRate,
-                                                    y: point.y
-                                                )
-                                            )
-                                            
-                                            lastRawPt = point
-                                        }
-                                    }
-                                    
-                                    let finalDy =
-                                    lastRawPt.y - lastCenter.y
-                                    
-                                    let finalDx =
-                                    abs(lastCenter.x - lastRawPt.x)
-                                    
-                                    if finalDy > 0.002 &&
-                                        finalDx < finalDy * 5.0 {
-                                        
-                                        self.tracerPointsNormalized.append(
-                                            CGPoint(
-                                                x: startPt.x +
-                                                (lastCenter.x - startPt.x) *
-                                                filterRate,
-                                                y: lastCenter.y
-                                            )
-                                        )
-                                    }
-                                    
-                                    self.videoShotTime =
-                                    relativeTime - 0.05
+                                        self.selectedClub == "Toy/Indoor"
+                                        ? 0.2
+                                        : 0.3
+                                    let initialShot = buildInitialShotSamples(
+                                        startPt: startPt,
+                                        filterRate: filterRate,
+                                        recentSamples: recentSamples,
+                                        terminalPoint: lastCenter,
+                                        terminalPts: lastCenterPts,
+                                        lastStationaryPts: lastStationaryAtStartPts,
+                                        estimatedStep: estimatedFrameStep,
+                                        firstTimestamp: firstTimestamp
+                                    )
+                                    self.tracerPointsNormalized = initialShot.samples.map(\.point)
+                                    self.liveTrackedSamples = initialShot.samples
+                                    self.videoShotTime = initialShot.shotTime
                                 }
                             }
                         }
@@ -1330,23 +2320,42 @@ class MeasurementViewModel: ObservableObject {
                             }
                             
                             if phaseNow2 == .armed {
-                                currentObservation =
-                                    VNDetectedObjectObservation(
-                                        boundingBox: visionBBox
-                                    )
+                                let isImpactBurstActive =
+                                    impactBurstUntil.isValid &&
+                                    CMTimeCompare(
+                                        pts,
+                                        impactBurstUntil
+                                    ) <= 0
 
-                                lastCenter = initialPoint
-                                recentPoints.removeAll()
-                                sequenceHandler =
-                                    VNSequenceRequestHandler()
+                                if isFlightSearchActive &&
+                                    isImpactBurstActive {
+                                    currentObservation =
+                                        VNDetectedObjectObservation(
+                                            boundingBox:
+                                                flightCandidateBox ??
+                                                flightSearchBox
+                                        )
+                                } else {
+                                    currentObservation =
+                                        VNDetectedObjectObservation(
+                                            boundingBox: visionBBox
+                                        )
 
-                                previousTrackerColor = nil
-                                recentOriginColorDiffs.removeAll()
+                                    lastCenter = initialPoint
+                                    lastCenterPts = .invalid
+                                    lastStationaryAtStartPts = .invalid
+                                    recentSamples.removeAll()
+                                    sequenceHandler =
+                                        VNSequenceRequestHandler()
 
-                                consecutiveOriginChangedFrames = 0
-                                consecutiveUpwardMoveFrames = 0
-                                consecutiveFrozenAwayFrames = 0
-                                consecutiveImpactDisappearFrames = 0
+                                    previousTrackerColor = nil
+                                    recentOriginColorDiffs.removeAll()
+
+                                    consecutiveOriginChangedFrames = 0
+                                    consecutiveUpwardMoveFrames = 0
+                                    consecutiveFrozenAwayFrames = 0
+                                    consecutiveImpactDisappearFrames = 0
+                                }
                             } else if phaseNow2 == .shotTracking {
                                 invalidTrackingFrames += 1
                                 
@@ -1380,9 +2389,7 @@ class MeasurementViewModel: ObservableObject {
                         break
                     }
                     
-                    try? await Task.sleep(
-                        nanoseconds: 5_000_000
-                    )
+                    try? await Task.sleep(nanoseconds: 5_000_000)
                 }
                 
                 print(
@@ -1396,6 +2403,7 @@ class MeasurementViewModel: ObservableObject {
                     """
                 )
                 
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     if self.phase == .armed {
                         self.hintText = "検知できませんでした。もう一度タップしてください。"
@@ -1406,6 +2414,7 @@ class MeasurementViewModel: ObservableObject {
                     }
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run { self.hintText = "動画の読み込みエラーが発生しました"; self.phase = .idle }
             }
         }
@@ -1420,13 +2429,30 @@ class MeasurementViewModel: ObservableObject {
         }
         camera.onAutoLockComplete = { [weak self] in
             DispatchQueue.main.async {
-                self?.phase = .armed; self?.hintText = "ロック＆録画開始！いつでも打てます"
+                self?.isWaitingToSearchForNextBall = false
+                self?.phase = .armed
+                self?.hintText = "ロック＆録画開始！いつでも打てます"
                 if let box = self?.debugBoundingBoxNormalized { self?.lockedBallCenter = CGPoint(x: box.midX, y: box.midY) }
             }
         }
-        camera.onRecordingStateChanged = { [weak self] isRec in DispatchQueue.main.async { self?.isRecording = isRec } }
+        camera.onRecordingStateChanged = { [weak self] isRec in
+            DispatchQueue.main.async {
+                guard let self else {
+                    return
+                }
+
+                self.isRecording = isRec
+                if !isRec {
+                    self.searchForNextBallWhenReady()
+                }
+            }
+        }
         camera.onVideoSaved = { [weak self] in DispatchQueue.main.async { self?.hintText = "動画をカメラロールに保存しました！" } }
-        camera.onTrackedPoint = { [weak self] point in
+        camera.onCameraUnavailable = { [weak self] message in
+            self?.hintText = message
+            self?.phase = .idle
+        }
+        camera.onTrackedPoint = { [weak self] point, presentationTime in
             guard let self else {
                 return
             }
@@ -1469,10 +2495,22 @@ class MeasurementViewModel: ObservableObject {
                     self.tracerPointsNormalized.append(
                         startPt
                     )
+                    self.liveTrackedSamples.append(
+                        TimedTrackedPoint(
+                            point: startPt,
+                            presentationTime: presentationTime
+                        )
+                    )
                 }
 
                 self.tracerPointsNormalized.append(
                     filteredPoint
+                )
+                self.liveTrackedSamples.append(
+                    TimedTrackedPoint(
+                        point: filteredPoint,
+                        presentationTime: presentationTime
+                    )
                 )
 
                 self.camera.pointsToDraw =
@@ -1516,11 +2554,18 @@ class MeasurementViewModel: ObservableObject {
                 }
 
                 self.runBallisticSimulation()
-                self.phase = .idle
-                self.hintText =
-                    "計測完了！動画を合成保存します..."
+                let savedPoints = self.tracerPointsNormalized
+                let shouldContinue = self.isContinuousAutoMode
+                if shouldContinue {
+                    self.waitForNextBall()
+                } else {
+                    self.phase = .idle
+                    self.hintText =
+                        "計測完了！動画を合成保存します..."
+                }
 
                 self.camera.stopRecordingWithMetrics(
+                    points: savedPoints,
                     carry: self.metrics.carryYards,
                     speed: self.metrics.ballSpeedMS,
                     launch: self.metrics.launchDeg,
@@ -1547,11 +2592,18 @@ class MeasurementViewModel: ObservableObject {
                 // ここから下はライブカメラ専用
                 if self.phase == .shotTracking {
                     self.runBallisticSimulation()
-                    self.phase = .idle
-                    self.hintText =
-                        "計測完了（途切れ）：先を予測保存します"
+                    let savedPoints = self.tracerPointsNormalized
+                    let shouldContinue = self.isContinuousAutoMode
+                    if shouldContinue {
+                        self.waitForNextBall()
+                    } else {
+                        self.phase = .idle
+                        self.hintText =
+                            "計測完了（途切れ）：先を予測保存します"
+                    }
 
                     self.camera.stopRecordingWithMetrics(
+                        points: savedPoints,
                         carry: self.metrics.carryYards,
                         speed: self.metrics.ballSpeedMS,
                         launch: self.metrics.launchDeg,
@@ -1559,9 +2611,13 @@ class MeasurementViewModel: ObservableObject {
                     )
 
                 } else if self.phase == .searching {
-                    self.phase = .idle
-                    self.hintText =
-                        "ボールを見失いました"
+                    if self.isContinuousAutoMode {
+                        self.hintText = "次のボールを探しています"
+                    } else {
+                        self.phase = .idle
+                        self.hintText =
+                            "ボールを見失いました"
+                    }
                     self.debugBoundingBoxNormalized = nil
                 }
             }
@@ -1576,6 +2632,10 @@ class MeasurementViewModel: ObservableObject {
                 }
 
                 let rawPoints = tracerPointsNormalized
+                let rawSamples = liveTrackedSamples
+                let hasPresentationTimes =
+                    rawSamples.count == rawPoints.count &&
+                    rawSamples.count >= 2
 
                 // startPt以外に最低1点あれば予測できるようにする
                 guard rawPoints.count >= 2 else {
@@ -1596,8 +2656,9 @@ class MeasurementViewModel: ObservableObject {
 
                 // 有効な実測点だけを抽出する
                 var measuredPoints: [CGPoint] = []
+                var measuredPresentationTimes: [CMTime] = []
 
-                for point in rawPoints {
+                for (index, point) in rawPoints.enumerated() {
                     let clampedPoint = CGPoint(
                         x: min(max(point.x, 0.0), 1.0),
                         y: min(max(point.y, 0.0), 1.0)
@@ -1613,9 +2674,19 @@ class MeasurementViewModel: ObservableObject {
                             distance <= 0.12 {
 
                             measuredPoints.append(clampedPoint)
+                            if hasPresentationTimes {
+                                measuredPresentationTimes.append(
+                                    rawSamples[index].presentationTime
+                                )
+                            }
                         }
                     } else {
                         measuredPoints.append(clampedPoint)
+                        if hasPresentationTimes {
+                            measuredPresentationTimes.append(
+                                rawSamples[index].presentationTime
+                            )
+                        }
                     }
                 }
 
@@ -1624,15 +2695,29 @@ class MeasurementViewModel: ObservableObject {
                 }
 
                 // 実測点の先頭と末尾から平均速度ベクトルを求める。
-                // 実測点は原則60fpsとして扱う。
+                // ライブカメラ・インポート動画ともにCMSampleBufferのPTSを使い、PTSが無い場合のみ実フレームレートへフォールバックする。
                 let firstMeasuredPoint = measuredPoints.first!
                 let lastMeasuredPoint = measuredPoints.last!
 
-                let measuredIntervals =
-                    max(1, measuredPoints.count - 1)
+                let fallbackFPS = CGFloat(
+                    max(isVideoMode ? activeVideoNominalFPS : 60.0, 1.0)
+                )
+                let fallbackMeasuredTime =
+                    CGFloat(max(1, measuredPoints.count - 1)) / fallbackFPS
 
-                let measuredTime =
-                    CGFloat(measuredIntervals) / 60.0
+                let measuredTime: CGFloat
+                if let firstTime = measuredPresentationTimes.first,
+                   let lastTime = measuredPresentationTimes.last {
+                    let duration = CMTimeGetSeconds(
+                        CMTimeSubtract(lastTime, firstTime)
+                    )
+                    measuredTime =
+                        duration > 0
+                        ? CGFloat(duration)
+                        : fallbackMeasuredTime
+                } else {
+                    measuredTime = fallbackMeasuredTime
+                }
 
                 var velocityX =
                     (lastMeasuredPoint.x - firstMeasuredPoint.x) /
@@ -1892,13 +2977,54 @@ class MeasurementViewModel: ObservableObject {
 extension MeasurementViewModel {
     private func exportImportedVideo(rawURL: URL) {
         let compDataPoints = self.tracerPointsNormalized; let carry = self.metrics.carryYards; let speed = self.metrics.ballSpeedMS; let launch = self.metrics.launchDeg; let apex = self.metrics.apexFeet
-        Task {
-            let asset = AVAsset(url: rawURL)
+        let adjustedShotTime = max(0.0, self.videoShotTime - 0.03)
+        let animDuration = max(2.0, min(4.5, self.simulatedHangTime * 0.8))
+        activeExportVideoURLs.insert(rawURL)
+
+        Task { [weak self] in
+            let finishExportCleanup: () -> Void = {
+                DispatchQueue.main.async {
+                    guard let self else {
+                        try? FileManager.default.removeItem(at: rawURL)
+                        return
+                    }
+                    self.activeExportVideoURLs.remove(rawURL)
+                    if self.currentVideoURL != rawURL {
+                        try? FileManager.default.removeItem(at: rawURL)
+                    }
+                }
+            }
+
+            guard let self else {
+                finishExportCleanup()
+                return
+            }
+
+            let asset = AVURLAsset(url: rawURL)
             do {
-                guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else { return }
-                let size = try await videoTrack.load(.naturalSize); let transform = try await videoTrack.load(.preferredTransform); let timeRange = try await videoTrack.load(.timeRange)
-                let renderSize = CGSize(width: abs(size.width * transform.a + size.height * transform.c), height: abs(size.width * transform.b + size.height * transform.d))
-                let composition = AVMutableComposition(); guard let compVideoTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { return }
+                guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
+                    finishExportCleanup()
+                    return
+                }
+                let size = try await videoTrack.load(.naturalSize)
+                let transform = try await videoTrack.load(.preferredTransform)
+                let timeRange = try await videoTrack.load(.timeRange)
+                let transformedRect = CGRect(origin: .zero, size: size).applying(transform)
+                let renderSize = CGSize(
+                    width: abs(transformedRect.width),
+                    height: abs(transformedRect.height)
+                )
+                let normalizedTransform = transform.concatenating(
+                    CGAffineTransform(
+                        translationX: -transformedRect.minX,
+                        y: -transformedRect.minY
+                    )
+                )
+                let composition = AVMutableComposition()
+                guard let compVideoTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                    finishExportCleanup()
+                    return
+                }
                 try compVideoTrack.insertTimeRange(timeRange, of: videoTrack, at: .zero)
                 if let audioTrack = try await asset.loadTracks(withMediaType: .audio).first {
                     if let compAudioTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) { try compAudioTrack.insertTimeRange(timeRange, of: audioTrack, at: .zero) }
@@ -1910,8 +3036,6 @@ extension MeasurementViewModel {
                 parentLayer.addSublayer(videoLayer); parentLayer.addSublayer(overlayLayer)
                 let tracerLayer = CAShapeLayer(); tracerLayer.frame = overlayLayer.bounds; tracerLayer.fillColor = UIColor.clear.cgColor; tracerLayer.strokeColor = UIColor(red: 0.9, green: 0.1, blue: 0.4, alpha: 0.90).cgColor; tracerLayer.lineWidth = 20.0; tracerLayer.lineCap = .round; tracerLayer.lineJoin = .round; tracerLayer.strokeEnd = 0.0
                 
-                let adjustedShotTime = max(0.0, self.videoShotTime - 0.03)
-                let animDuration = max(2.0, min(4.5, self.simulatedHangTime * 0.8))
                 var apexIndex = 0; var minNormalizedY: CGFloat = 1.0; var totalLength: CGFloat = 0.0; var dists: [CGFloat] = []
                 
                 if compDataPoints.count > 1 {
@@ -1968,15 +3092,31 @@ extension MeasurementViewModel {
                 }
                 
                 let videoComp = AVMutableVideoComposition(); videoComp.renderSize = renderSize; videoComp.frameDuration = CMTime(value: 1, timescale: 60)
-                let instruction = AVMutableVideoCompositionInstruction(); instruction.timeRange = timeRange; let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: compVideoTrack); layerInstruction.setTransform(transform, at: .zero); instruction.layerInstructions = [layerInstruction]
+                let instruction = AVMutableVideoCompositionInstruction(); instruction.timeRange = timeRange; let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: compVideoTrack); layerInstruction.setTransform(normalizedTransform, at: .zero); instruction.layerInstructions = [layerInstruction]
                 videoComp.instructions = [instruction] as [AVVideoCompositionInstructionProtocol]
                 videoComp.animationTool = AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: videoLayer, in: parentLayer)
                 
                 let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "_import_composite.mp4")
-                guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else { return }
+                guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
+                    finishExportCleanup()
+                    return
+                }
                 export.videoComposition = videoComp; export.outputURL = outURL; export.outputFileType = .mp4
-                await export.export(); if export.status == .completed { self.saveToPhotos(url: outURL) } else { DispatchQueue.main.async { self.hintText = "動画の合成に失敗しました" } }
-            } catch { DispatchQueue.main.async { self.hintText = "保存処理エラー" } }
+                await export.export()
+                if export.status == .completed {
+                    self.saveToPhotos(url: outURL) {
+                        try? FileManager.default.removeItem(at: outURL)
+                        finishExportCleanup()
+                    }
+                } else {
+                    try? FileManager.default.removeItem(at: outURL)
+                    finishExportCleanup()
+                    DispatchQueue.main.async { self.hintText = "動画の合成に失敗しました" }
+                }
+            } catch {
+                finishExportCleanup()
+                DispatchQueue.main.async { self.hintText = "保存処理エラー" }
+            }
         }
     }
     
@@ -1996,10 +3136,20 @@ extension MeasurementViewModel {
         layer.opacity = 0.0; let anim = CABasicAnimation(keyPath: "opacity"); anim.fromValue = 0.0; anim.toValue = 1.0; anim.duration = 0.15; anim.beginTime = AVCoreAnimationBeginTimeAtZero + beginTime; anim.isRemovedOnCompletion = false; anim.fillMode = .both; layer.add(anim, forKey: "show")
     }
 
-    private func saveToPhotos(url: URL) {
-        PHPhotoLibrary.requestAuthorization { status in
-            guard status == .authorized || status == .limited else { return }
-            PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url) }) { saved, _ in DispatchQueue.main.async { self.hintText = saved ? "動画をカメラロールに保存しました！" : "保存に失敗しました" } }
+    private func saveToPhotos(url: URL, completion: (() -> Void)? = nil) {
+        PHPhotoLibrary.requestAuthorization { [weak self] status in
+            guard status == .authorized || status == .limited else {
+                completion?()
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            }) { saved, _ in
+                DispatchQueue.main.async {
+                    self?.hintText = saved ? "動画をカメラロールに保存しました！" : "保存に失敗しました"
+                }
+                completion?()
+            }
         }
     }
 }

@@ -1,6 +1,30 @@
 import SwiftUI
 import PhotosUI
 import AVFoundation
+import CoreTransferable
+import UniformTypeIdentifiers
+
+struct ImportedVideoFile: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            let fileExtension = received.file.pathExtension.isEmpty
+                ? "mov"
+                : received.file.pathExtension
+            let destinationURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension(fileExtension)
+
+            try FileManager.default.copyItem(
+                at: received.file,
+                to: destinationURL
+            )
+
+            return ImportedVideoFile(url: destinationURL)
+        }
+    }
+}
 
 struct MeasurementScreen: View {
     @StateObject private var vm = MeasurementViewModel()
@@ -21,7 +45,7 @@ struct MeasurementScreen: View {
                     vm.selectedClub = "Driver" // デフォルト
                 }
                 .onDisappear {
-                    vm.camera.stop()
+                    vm.stopMeasurement()
                 }
                 
                 // 動画モードの時は、サムネイル画像をカメラ映像の「上」に重ねて表示する
@@ -43,7 +67,7 @@ struct MeasurementScreen: View {
                     Color.white.opacity(0.001) // 確実にタップを拾うため透過色を指定
                         .contentShape(Rectangle())
                         .onTapGesture(coordinateSpace: .local) { location in
-                            if vm.phase == .armed || vm.phase == .shotTracking {
+                            if vm.phase == .shotTracking {
                                 vm.forceEndAndSave()
 
                             } else if vm.isTapEnabled {
@@ -57,7 +81,7 @@ struct MeasurementScreen: View {
                                     )
                                 }
 
-                                vm.armTracking(atPixelPoint: location)
+                                vm.armTracking(atPixelPoint: location, in: geo.size)
                             }
                         }
                 }
@@ -67,7 +91,8 @@ struct MeasurementScreen: View {
                     let screenW = geo.size.width
                     let screenH = geo.size.height
                     
-                    if vm.phase == .searching {
+                    if vm.phase == .searching ||
+                        vm.phase == .waitingForNextBall {
                         TargetGuideOverlay()
                     }
                     
@@ -94,9 +119,15 @@ struct MeasurementScreen: View {
                         }
                     }
                     
+                    let displayTracerPoints = displayNormalizedPoints(
+                        vm.tracerPointsNormalized,
+                        containerSize: geo.size,
+                        thumbnailSize: vm.videoThumbnail?.size
+                    )
+
                     // リアルタイム弾道トレーサー
                     TracerOverlayGlow(
-                        pointsNormalized: vm.tracerPointsNormalized,
+                        pointsNormalized: displayTracerPoints,
                         color: Color(red: 1.0, green: 0.0, blue: 0.35),
                         opacity: vm.tracerOpacity,
                         width: vm.tracerWidth,
@@ -106,8 +137,8 @@ struct MeasurementScreen: View {
                     )
                     
                     // リアルタイムPGAツアーステータステロップ
-                    if vm.metrics.carryYards > 0 && vm.tracerPointsNormalized.count > 1 {
-                        let layout = calculateLayout(points: vm.tracerPointsNormalized, width: screenW, height: screenH)
+                    if vm.metrics.carryYards > 0 && displayTracerPoints.count > 1 {
+                        let layout = calculateLayout(points: displayTracerPoints, width: screenW, height: screenH)
                         
                         PopupBubbleView(
                             text: String(format: "BALL SPEED %.1f m/s  /  LAUNCH %.1f°", vm.metrics.ballSpeedMS, vm.metrics.launchDeg),
@@ -238,11 +269,29 @@ struct MeasurementScreen: View {
             .onChange(of: selectedItem) {
                 guard let item = selectedItem else { return }
                 Task {
-                    if let data = try? await item.loadTransferable(type: Data.self) {
-                        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
-                        try? data.write(to: tempURL)
+                    do {
+                        guard let video = try await item.loadTransferable(
+                            type: ImportedVideoFile.self
+                        ) else {
+                            await MainActor.run {
+                                selectedItem = nil
+                                vm.handleVideoImportFailure(
+                                    "選択した動画を読み込めませんでした。"
+                                )
+                            }
+                            return
+                        }
+
                         await MainActor.run {
-                            vm.prepareVideoAnalysis(at: tempURL)
+                            selectedItem = nil
+                            vm.prepareVideoAnalysis(at: video.url)
+                        }
+                    } catch {
+                        await MainActor.run {
+                            selectedItem = nil
+                            vm.handleVideoImportFailure(
+                                "動画の読み込みに失敗しました。別の動画を選択してください。"
+                            )
                         }
                     }
                 }
@@ -403,6 +452,32 @@ struct MeasurementScreen: View {
             y: normalizedPoint.y * displayedHeight - cropY
         )
     }
+
+    private func displayNormalizedPoints(
+        _ points: [CGPoint],
+        containerSize: CGSize,
+        thumbnailSize: CGSize?
+    ) -> [CGPoint] {
+        guard let thumbnailSize,
+              containerSize.width > 0,
+              containerSize.height > 0,
+              thumbnailSize.width > 0,
+              thumbnailSize.height > 0 else {
+            return points
+        }
+
+        return points.map { point in
+            let displayPoint = displayPointForAspectFillNormalizedPoint(
+                normalizedPoint: point,
+                containerSize: containerSize,
+                imageSize: thumbnailSize
+            )
+            return CGPoint(
+                x: displayPoint.x / containerSize.width,
+                y: displayPoint.y / containerSize.height
+            )
+        }
+    }
     
 }
 
@@ -562,6 +637,18 @@ struct BottomControlBar: View {
 
             Spacer()
 
+            if vm.isVideoMode {
+                Button(action: {
+                    vm.returnToLiveCamera()
+                }) {
+                    Label("Camera", systemImage: "camera.fill")
+                        .font(.footnote)
+                        .bold()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+            }
+
             Button(action: {
                 vm.startAutoMode()
             }) {
@@ -597,6 +684,9 @@ struct BottomControlBar: View {
 
         case .shotTracking:
             return .red
+
+        case .waitingForNextBall:
+            return .orange
         }
     }
 }

@@ -14,7 +14,8 @@ fileprivate enum ArrowDirection {
 final class CameraManager: NSObject {
     let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "camera.session.queue")
-    private let visionQueue  = DispatchQueue(label: "camera.vision.queue")
+    // Vision の状態とフレーム処理はこの直列キューだけで更新する。
+    private let visionQueue = DispatchQueue(label: "camera.vision.queue")
     private let videoOutput = AVCaptureVideoDataOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
     
@@ -51,7 +52,9 @@ final class CameraManager: NSObject {
         let launch: Double
         let apex: Double
     }
-    private var lastCompositeData: CompositeData?
+    private var pendingComposites: [URL: CompositeData] = [:]
+    private var activeRecordingURL: URL?
+    private var shouldRestartRecordingAfterStop = false
     private var currentZoomScale: CGFloat = 1.0
 
     private let moveThreshold: CGFloat = 0.006
@@ -67,10 +70,17 @@ final class CameraManager: NSObject {
     private var stabilityCounter: Int = 0
     private let requiredStabilityFrames = 45
     private var autoScanVisionBox: CGRect?
+    private var lastVisionTimestamp = CMTime.invalid
+    private var lastUIUpdateTimestamp = CMTime.invalid
+    private var visionBurstUntil = CMTime.invalid
+    private let visionFrameInterval = CMTime(value: 1, timescale: 30)
+    private let visionBurstDuration = CMTime(value: 3, timescale: 10)
+    private let uiFrameInterval = CMTime(value: 1, timescale: 20)
+    private var microphoneAvailable = false
 
     var pointsToDraw: [CGPoint] = []
 
-    var onTrackedPoint: ((CGPoint) -> Void)?
+    var onTrackedPoint: ((CGPoint, CMTime) -> Void)?
     var onShotBegan: (() -> Void)?
     var onShotEnded: (() -> Void)?
     var onTrackingLost: (() -> Void)?
@@ -78,15 +88,39 @@ final class CameraManager: NSObject {
     var onAutoLockComplete: (() -> Void)?
     var onRecordingStateChanged: ((Bool) -> Void)?
     var onVideoSaved: (() -> Void)?
+    var onCameraUnavailable: ((String) -> Void)?
 
     func setPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
         self.previewLayer = layer
     }
 
     func start() {
-        configureIfNeeded()
-        sessionQueue.async { [weak self] in
-            if self?.session.isRunning == false { self?.session.startRunning() }
+        requestPermissions { [weak self] cameraGranted, microphoneGranted in
+            guard let self else { return }
+            guard cameraGranted else {
+                DispatchQueue.main.async {
+                    self.onCameraUnavailable?("カメラへのアクセスが許可されていません。設定からカメラを許可してください。")
+                }
+                return
+            }
+
+            self.visionQueue.async {
+                self.microphoneAvailable = microphoneGranted
+                self.configureIfNeeded()
+                self.sessionQueue.async { [weak self] in
+                    if self?.session.isRunning == false { self?.session.startRunning() }
+                }
+            }
+        }
+    }
+
+    private func requestPermissions(
+        completion: @escaping (Bool, Bool) -> Void
+    ) {
+        AVCaptureDevice.requestAccess(for: .video) { cameraGranted in
+            AVCaptureDevice.requestAccess(for: .audio) { microphoneGranted in
+                completion(cameraGranted, microphoneGranted)
+            }
         }
     }
 
@@ -111,44 +145,87 @@ final class CameraManager: NSObject {
         }
     }
 
-    private func startRecording() {
+    private func beginRecordingOnSessionQueue() {
+        dispatchPrecondition(condition: .onQueue(sessionQueue))
         guard !movieOutput.isRecording else { return }
-        if let connection = movieOutput.connection(with: .video) {
-            if connection.isVideoOrientationSupported {
-                connection.videoOrientation = self.getCurrentVideoOrientation()
-            }
+        if let connection = movieOutput.connection(with: .video),
+           connection.isVideoOrientationSupported {
+            connection.videoOrientation = getCurrentVideoOrientation()
         }
         let tempDir = FileManager.default.temporaryDirectory
         let fileURL = tempDir.appendingPathComponent(UUID().uuidString + ".mp4")
+        activeRecordingURL = fileURL
+        shouldRestartRecordingAfterStop = false
+        let startedAt = CACurrentMediaTime()
+        visionQueue.async { [weak self] in
+            self?.recordingStartTime = startedAt
+        }
         movieOutput.startRecording(to: fileURL, recordingDelegate: self)
-        DispatchQueue.main.async { self.onRecordingStateChanged?(true) }
+        DispatchQueue.main.async { [weak self] in
+            self?.onRecordingStateChanged?(true)
+        }
     }
 
-    func stopRecordingWithMetrics(carry: Double, speed: Double, launch: Double, apex: Double) {
-        guard phase != .idle else { return }
-        self.shotEndTime = CACurrentMediaTime()
-        self.phase = .idle
-        
-        let rStart = self.recordingStartTime ?? CACurrentMediaTime()
-        let sStart = self.shotStartTime ?? CACurrentMediaTime()
-        let sEnd = self.shotEndTime ?? CACurrentMediaTime()
-        let delay = max(0, sStart - rStart)
-        let duration = max(0.1, sEnd - sStart)
-        
-        self.lastCompositeData = CompositeData(
-            points: self.pointsToDraw,
-            delay: delay,
-            duration: duration,
-            carry: carry,
-            speed: speed,
-            launch: launch,
-            apex: apex
-        )
-        
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            guard self.movieOutput.isRecording else { return }
-            self.movieOutput.stopRecording()
-            DispatchQueue.main.async { self.onRecordingStateChanged?(false) }
+    private func startRecording() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if self.movieOutput.isRecording {
+                self.shouldRestartRecordingAfterStop = true
+                if let currentURL = self.activeRecordingURL,
+                   self.pendingComposites[currentURL] == nil {
+                    self.movieOutput.stopRecording()
+                }
+                return
+            }
+            self.beginRecordingOnSessionQueue()
+        }
+    }
+
+    func stopRecordingWithMetrics(
+        points: [CGPoint],
+        carry: Double,
+        speed: Double,
+        launch: Double,
+        apex: Double
+    ) {
+        visionQueue.async { [weak self] in
+            guard let self, self.phase != .idle else { return }
+            self.shotEndTime = CACurrentMediaTime()
+            self.phase = .idle
+
+            let rStart = self.recordingStartTime ?? CACurrentMediaTime()
+            let sStart = self.shotStartTime ?? CACurrentMediaTime()
+            let sEnd = self.shotEndTime ?? CACurrentMediaTime()
+            let compData = CompositeData(
+                points: points,
+                delay: max(0, sStart - rStart),
+                duration: max(0.1, sEnd - sStart),
+                carry: carry,
+                speed: speed,
+                launch: launch,
+                apex: apex
+            )
+
+            self.sessionQueue.async { [weak self] in
+                guard let self else { return }
+                guard let targetURL = self.activeRecordingURL,
+                      self.movieOutput.isRecording else {
+                    DispatchQueue.main.async {
+                        self.onRecordingStateChanged?(false)
+                    }
+                    return
+                }
+                self.pendingComposites[targetURL] = compData
+                self.shouldRestartRecordingAfterStop = false
+
+                self.sessionQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    guard let self else { return }
+                    if self.movieOutput.isRecording,
+                       self.activeRecordingURL == targetURL {
+                        self.movieOutput.stopRecording()
+                    }
+                }
+            }
         }
     }
 
@@ -162,48 +239,74 @@ final class CameraManager: NSObject {
     }
 
     func processExternalBuffer(_ pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation, time: CMTime) {
+        dispatchPrecondition(condition: .onQueue(visionQueue))
         if self.phase == .armed {
             if let channels = self.audioConnection?.audioChannels {
                 for channel in channels {
                     if channel.peakHoldLevel > -3.0 {
                         self.impactSoundTime = CACurrentMediaTime()
+                        if !visionBurstUntil.isValid ||
+                            CMTimeCompare(time, visionBurstUntil) > 0 {
+                            self.visionBurstUntil = CMTimeAdd(
+                                time,
+                                self.visionBurstDuration
+                            )
+                        }
                     }
                 }
             }
         }
-        visionQueue.async { [weak self] in
-            guard let self = self else { return }
-            if self.phase == .searching { self.runAutoDetectionScan(on: pixelBuffer) }
-            else if self.trackingObservation != nil { self.performVisionTracking(pixelBuffer: pixelBuffer, orientation: .up) }
+        let isVisionBurstActive =
+            visionBurstUntil.isValid &&
+            CMTimeCompare(time, visionBurstUntil) <= 0
+        guard isVisionBurstActive ||
+                lastVisionTimestamp == .invalid ||
+                CMTimeCompare(
+                    CMTimeSubtract(time, lastVisionTimestamp),
+                    visionFrameInterval
+                ) >= 0 else {
+            return
+        }
+        lastVisionTimestamp = time
+        if self.phase == .searching { self.runAutoDetectionScan(on: pixelBuffer, timestamp: time) }
+        else if self.trackingObservation != nil {
+            self.performVisionTracking(pixelBuffer: pixelBuffer, orientation: orientation, timestamp: time)
         }
     }
 
-    private func runAutoDetectionScan(on pixelBuffer: CVPixelBuffer) {
+    private func runAutoDetectionScan(on pixelBuffer: CVPixelBuffer, timestamp: CMTime) {
         guard let scanBox = autoScanVisionBox else { return }
         if self.trackingObservation == nil {
             self.trackingObservation = VNDetectedObjectObservation(boundingBox: scanBox)
             self.sequenceHandler = VNSequenceRequestHandler()
         }
-        self.performVisionTracking(pixelBuffer: pixelBuffer, orientation: .up)
+        self.performVisionTracking(pixelBuffer: pixelBuffer, orientation: .up, timestamp: timestamp)
     }
 
     func startAutoDetection(atNormalizedViewPoint viewPoint: CGPoint) {
-        if movieOutput.isRecording {
-            self.lastCompositeData = nil
-            movieOutput.stopRecording()
-            DispatchQueue.main.async { self.onRecordingStateChanged?(false) }
-        }
         guard let layer = previewLayer else { return }
         let pixelPoint = CGPoint(x: viewPoint.x * layer.bounds.width, y: viewPoint.y * layer.bounds.height)
         let devicePoint = layer.captureDevicePointConverted(fromLayerPoint: pixelPoint)
         let visionCenter = CGPoint(x: devicePoint.x, y: 1.0 - devicePoint.y)
         let boxWidth: CGFloat = 0.06
         let boxHeight: CGFloat = boxWidth * (16.0 / 9.0)
-        self.autoScanVisionBox = CGRect(x: visionCenter.x - boxWidth/2, y: visionCenter.y - boxHeight/2, width: boxWidth, height: boxHeight)
-        self.phase = .searching
-        self.stabilityCounter = 0
-        self.trackingObservation = nil
-        print("🔍 [CameraManager] オートスキャンを開始しました")
+        let scanBox = CGRect(
+            x: visionCenter.x - boxWidth / 2,
+            y: visionCenter.y - boxHeight / 2,
+            width: boxWidth,
+            height: boxHeight
+        ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+
+        visionQueue.async { [weak self] in
+            guard let self else { return }
+            self.autoScanVisionBox = scanBox
+            self.phase = .searching
+            self.stabilityCounter = 0
+            self.trackingObservation = nil
+            self.lastVisionTimestamp = .invalid
+            self.visionBurstUntil = .invalid
+            self.stopRecordingIfNeeded()
+        }
     }
 
     func armTracking(atPixelPoint viewPoint: CGPoint) {
@@ -213,12 +316,15 @@ final class CameraManager: NSObject {
         let boxWidth: CGFloat = 0.05
         let boxHeight: CGFloat = boxWidth * (16.0 / 9.0)
         let visionBBox = CGRect(x: visionCenter.x - boxWidth/2, y: visionCenter.y - boxHeight/2, width: boxWidth, height: boxHeight)
-        self.lockOn(visionBBox: visionBBox)
+        visionQueue.async { [weak self] in
+            self?.lockOn(visionBBox: visionBBox)
+        }
     }
     
     private func lockOn(visionBBox: CGRect) {
         trackingObservation = VNDetectedObjectObservation(boundingBox: visionBBox)
         sequenceHandler = VNSequenceRequestHandler()
+        visionBurstUntil = .invalid
         phase = .armed
         baselinePoint = nil
         shotStartTime = nil
@@ -243,15 +349,26 @@ final class CameraManager: NSObject {
     }
 
     func stopTracking() {
-        trackingObservation = nil
-        self.phase = .idle
-        if movieOutput.isRecording {
-            self.lastCompositeData = nil
-            movieOutput.stopRecording()
-            DispatchQueue.main.async { self.onRecordingStateChanged?(false) }
+        visionQueue.async { [weak self] in
+            guard let self else { return }
+            self.trackingObservation = nil
+            self.phase = .idle
+            self.stopRecordingIfNeeded()
+            DispatchQueue.main.async { self.onDebugBoundingBox?(nil) }
         }
-        DispatchQueue.main.async { self.onDebugBoundingBox?(nil) }
-        print("🛑 [CameraManager] トラッキングを停止しました")
+    }
+
+    private func stopRecordingIfNeeded() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.shouldRestartRecordingAfterStop = false
+            guard self.movieOutput.isRecording else { return }
+            if let currentURL = self.activeRecordingURL,
+               self.pendingComposites[currentURL] != nil {
+                return
+            }
+            self.movieOutput.stopRecording()
+        }
     }
 
     private func configureIfNeeded() {
@@ -260,15 +377,29 @@ final class CameraManager: NSObject {
             session.beginConfiguration()
             if session.canSetSessionPreset(.inputPriority) { session.sessionPreset = .inputPriority }
             guard let videoDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-                  let videoInput = try? AVCaptureDeviceInput(device: videoDevice) else { return }
+                  let videoInput = try? AVCaptureDeviceInput(device: videoDevice) else {
+                session.commitConfiguration()
+                DispatchQueue.main.async {
+                    self.onCameraUnavailable?("利用可能な背面カメラを初期化できませんでした。")
+                }
+                return
+            }
             if session.canAddInput(videoInput) { session.addInput(videoInput) }
             self.videoDevice = videoDevice
-            if let audioDevice = AVCaptureDevice.default(for: .audio),
+            if microphoneAvailable,
+               let audioDevice = AVCaptureDevice.default(for: .audio),
                let audioInput = try? AVCaptureDeviceInput(device: audioDevice) {
                 if session.canAddInput(audioInput) { session.addInput(audioInput) }
             }
             videoOutput.alwaysDiscardsLateVideoFrames = true
-            videoOutput.setSampleBufferDelegate(self, queue: DispatchQueue(label: "camera.video.output.queue"))
+            videoOutput.setSampleBufferDelegate(self, queue: visionQueue)
+            guard session.canAddOutput(videoOutput) else {
+                session.commitConfiguration()
+                DispatchQueue.main.async {
+                    self.onCameraUnavailable?("カメラ映像の出力を構成できませんでした。")
+                }
+                return
+            }
             session.addOutput(videoOutput)
             let audioQueue = DispatchQueue(label: "camera.audio.queue")
             audioOutput.setSampleBufferDelegate(self, queue: audioQueue)
@@ -283,15 +414,27 @@ final class CameraManager: NSObject {
         }
     }
 
-    private func performVisionTracking(pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) {
+    private func performVisionTracking(
+        pixelBuffer: CVPixelBuffer,
+        orientation: CGImagePropertyOrientation,
+        timestamp: CMTime
+    ) {
         guard let currentObs = trackingObservation else { return }
         let request = VNTrackObjectRequest(detectedObjectObservation: currentObs)
         request.trackingLevel = .accurate
-        try? sequenceHandler.perform([request], on: pixelBuffer, orientation: orientation)
+        do {
+            try sequenceHandler.perform([request], on: pixelBuffer, orientation: orientation)
+        } catch {
+            handleLost()
+            return
+        }
         guard let result = request.results?.first as? VNDetectedObjectObservation,
               result.confidence >= self.minConfidence else {
             activeTrackingFrames = 0
-            if self.phase != .searching { DispatchQueue.main.async { self.onDebugBoundingBox?(nil); self.handleLost() } }
+            if self.phase != .searching {
+                DispatchQueue.main.async { self.onDebugBoundingBox?(nil) }
+                self.handleLost()
+            }
             else { self.trackingObservation = nil; stabilityCounter = 0; DispatchQueue.main.async { self.onDebugBoundingBox?(nil) } }
             return
         }
@@ -307,27 +450,53 @@ final class CameraManager: NSObject {
         
         activeTrackingFrames += 1
         
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, let layer = self.previewLayer else { return }
-            let viewNormRect = self.rectNormalizedInView(fromVisionBBox: visionBBox, layer: layer)
-            let centerPoint = CGPoint(x: viewNormRect.midX, y: viewNormRect.midY)
-            if self.phase == .searching {
-                let pixelWidth = viewNormRect.width * layer.bounds.width
-                let pixelHeight = viewNormRect.height * layer.bounds.height
-                let aspectRatio = pixelWidth / pixelHeight
-                let widthRatio = viewNormRect.width
-                if aspectRatio < 0.5 || aspectRatio > 2.0 || widthRatio < 0.02 || widthRatio > 0.25 {
-                    self.trackingObservation = nil
-                    stabilityCounter = 0
-                    self.onDebugBoundingBox?(nil)
-                    return
-                }
-                self.onDebugBoundingBox?(nil)
-                self.checkStability(p: centerPoint, visionBBox: visionBBox)
-            } else {
-                self.onDebugBoundingBox?(viewNormRect)
-                self.processPointUpdate(p: centerPoint, currentBBox: visionBBox)
+        let centerPoint = CGPoint(x: visionBBox.midX, y: 1.0 - visionBBox.midY)
+        publishDebugBoxIfNeeded(visionBBox, timestamp: timestamp)
+
+        if self.phase == .searching {
+            let aspectRatio = visionBBox.width / max(visionBBox.height, .leastNonzeroMagnitude)
+            let widthRatio = visionBBox.width
+            if aspectRatio < 0.5 || aspectRatio > 2.0 || widthRatio < 0.02 || widthRatio > 0.25 {
+                self.trackingObservation = nil
+                stabilityCounter = 0
+                return
             }
+            self.checkStability(p: centerPoint, visionBBox: visionBBox)
+        } else {
+            self.processPointUpdate(p: centerPoint, currentBBox: visionBBox, timestamp: timestamp)
+        }
+    }
+
+    private func publishDebugBoxIfNeeded(_ visionBBox: CGRect, timestamp: CMTime) {
+        guard lastUIUpdateTimestamp == .invalid ||
+                CMTimeCompare(CMTimeSubtract(timestamp, lastUIUpdateTimestamp), uiFrameInterval) >= 0 else {
+            return
+        }
+        lastUIUpdateTimestamp = timestamp
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let layer = self.previewLayer else { return }
+            self.onDebugBoundingBox?(self.rectNormalizedInView(fromVisionBBox: visionBBox, layer: layer))
+        }
+    }
+
+    private func publishTrackedPoint(
+        visionBBox: CGRect,
+        fallbackPoint: CGPoint,
+        timestamp: CMTime
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let point: CGPoint
+            if let layer = self.previewLayer {
+                let rect = self.rectNormalizedInView(
+                    fromVisionBBox: visionBBox,
+                    layer: layer
+                )
+                point = CGPoint(x: rect.midX, y: rect.midY)
+            } else {
+                point = fallbackPoint
+            }
+            self.onTrackedPoint?(point, timestamp)
         }
     }
 
@@ -337,15 +506,16 @@ final class CameraManager: NSObject {
                 stabilityCounter += 1
                 if stabilityCounter > requiredStabilityFrames {
                     self.lockOn(visionBBox: visionBBox)
-                    self.onAutoLockComplete?()
-                    let generator = UIImpactFeedbackGenerator(style: .heavy)
-                    generator.impactOccurred()
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onAutoLockComplete?()
+                        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+                    }
                 }
             } else { stabilityCounter = 0; baselinePoint = p }
         } else { baselinePoint = p }
     }
 
-    private func processPointUpdate(p: CGPoint, currentBBox: CGRect) {
+    private func processPointUpdate(p: CGPoint, currentBBox: CGRect, timestamp: CMTime) {
         switch self.phase {
         case .shotTracking:
             // ★ 修正: 「上方向に進まない点」や「横ブレ」は捨てる点群フィルタリング
@@ -361,7 +531,11 @@ final class CameraManager: NSObject {
                 }
             }
             
-            self.onTrackedPoint?(p)
+            publishTrackedPoint(
+                visionBBox: currentBBox,
+                fallbackPoint: p,
+                timestamp: timestamp
+            )
             trackingFrameCounter += 1
             if trackingFrameCounter >= maxTrackingFrames { baselinePoint = nil; self.onShotEnded?(); return }
             if let base = baselinePoint {
@@ -388,16 +562,29 @@ final class CameraManager: NSObject {
                 if moved && !isJustAddressing && isStableTracking { overThresholdCount += 1 } else { overThresholdCount = 0 }
                 
                 if (overThresholdCount >= requiredConsecutive || (moved && heardImpact)) && !isJustAddressing && isStableTracking {
-                    if !heardImpact {
+                    if self.microphoneAvailable && !heardImpact {
                         print("🚫 [CameraManager] 大きな動きを検知しましたが、インパクト音がありません。無視します。")
                         overThresholdCount = 0
                     } else {
                         print("  ➡️ ✅✅ ボールの移動とインパクト音を確認！本物のショット確定！！！ ✅✅")
                         phase = .shotTracking
+                        if !visionBurstUntil.isValid ||
+                            CMTimeCompare(timestamp, visionBurstUntil) > 0 {
+                            visionBurstUntil = CMTimeAdd(
+                                timestamp,
+                                visionBurstDuration
+                            )
+                        }
                         trackingFrameCounter = 0
                         shotStartTime = impactSoundTime ?? CACurrentMediaTime()
-                        self.onShotBegan?()
-                        self.onTrackedPoint?(p)
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onShotBegan?()
+                        }
+                        publishTrackedPoint(
+                            visionBBox: currentBBox,
+                            fallbackPoint: p,
+                            timestamp: timestamp
+                        )
                         stopStabilityCounter = 0
                     }
                 }
@@ -408,11 +595,20 @@ final class CameraManager: NSObject {
     }
 
     private func rectNormalizedInView(fromVisionBBox visionBBox: CGRect, layer: AVCaptureVideoPreviewLayer) -> CGRect {
+        guard layer.bounds.width > 0, layer.bounds.height > 0 else {
+            return .zero
+        }
         let topLeftDevice = CGPoint(x: visionBBox.minX, y: 1.0 - visionBBox.maxY)
         let bottomRightDevice = CGPoint(x: visionBBox.maxX, y: 1.0 - visionBBox.minY)
         let topLeftView = layer.layerPointConverted(fromCaptureDevicePoint: topLeftDevice)
         let bottomRightView = layer.layerPointConverted(fromCaptureDevicePoint: bottomRightDevice)
-        return CGRect(x: topLeftView.x / layer.bounds.width, y: topLeftView.y / layer.bounds.height, width: (bottomRightView.x - topLeftView.x) / layer.bounds.width, height: (bottomRightView.y - topLeftView.y) / layer.bounds.height)
+        let rawRect = CGRect(
+            x: topLeftView.x / layer.bounds.width,
+            y: topLeftView.y / layer.bounds.height,
+            width: (bottomRightView.x - topLeftView.x) / layer.bounds.width,
+            height: (bottomRightView.y - topLeftView.y) / layer.bounds.height
+        )
+        return rawRect.standardized
     }
 
     private func handleLost() {
@@ -423,22 +619,44 @@ final class CameraManager: NSObject {
     private func configureHighFPS(for device: AVCaptureDevice, targetFPS: Float64) {
         var bestFormat: AVCaptureDevice.Format?
         var bestFrameRateRange: AVFrameRateRange?
+        var largestPixelCount: Int64 = 0
+
         for format in device.formats {
+            let dimensions = CMVideoFormatDescriptionGetDimensions(
+                format.formatDescription
+            )
+            let pixelCount =
+                Int64(dimensions.width) * Int64(dimensions.height)
+
             for range in format.videoSupportedFrameRateRanges {
-                if range.maxFrameRate >= targetFPS {
-                    if bestFormat == nil || range.maxFrameRate > bestFrameRateRange!.maxFrameRate {
-                        bestFormat = format
-                        bestFrameRateRange = range
-                    }
+                guard range.minFrameRate <= targetFPS,
+                      range.maxFrameRate >= targetFPS else {
+                    continue
+                }
+
+                if pixelCount > largestPixelCount ||
+                    (pixelCount == largestPixelCount &&
+                        range.maxFrameRate > (bestFrameRateRange?.maxFrameRate ?? 0)) {
+                    bestFormat = format
+                    bestFrameRateRange = range
+                    largestPixelCount = pixelCount
                 }
             }
         }
-        if let format = bestFormat, let range = bestFrameRateRange {
-            try? device.lockForConfiguration()
-            device.activeFormat = format
-            device.activeVideoMinFrameDuration = range.minFrameDuration
-            device.activeVideoMaxFrameDuration = range.minFrameDuration
-            device.unlockForConfiguration()
+
+        if let format = bestFormat, bestFrameRateRange != nil {
+            do {
+                try device.lockForConfiguration()
+                device.activeFormat = format
+                let frameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
+                device.activeVideoMinFrameDuration = frameDuration
+                device.activeVideoMaxFrameDuration = frameDuration
+                device.unlockForConfiguration()
+            } catch {
+                DispatchQueue.main.async {
+                    self.onCameraUnavailable?("高フレームレート撮影を設定できませんでした。")
+                }
+            }
         }
     }
 }
@@ -446,9 +664,32 @@ final class CameraManager: NSObject {
 // MARK: - Video Compositor with Rounded System Font & Centered Text Alignment
 extension CameraManager: AVCaptureFileOutputRecordingDelegate {
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL, from connections: [AVCaptureConnection], error: Error?) {
-        if let error = error { return }
-        guard let compData = self.lastCompositeData else { try? FileManager.default.removeItem(at: outputFileURL); return }
-        self.compositeTracerAndSave(rawURL: outputFileURL, compData: compData)
+        sessionQueue.async { [weak self] in
+            guard let self else {
+                try? FileManager.default.removeItem(at: outputFileURL)
+                return
+            }
+            if self.activeRecordingURL == outputFileURL {
+                self.activeRecordingURL = nil
+            }
+            let compData = self.pendingComposites.removeValue(forKey: outputFileURL)
+            let shouldRestart = self.shouldRestartRecordingAfterStop
+            self.shouldRestartRecordingAfterStop = false
+
+            if shouldRestart {
+                self.beginRecordingOnSessionQueue()
+            } else {
+                DispatchQueue.main.async {
+                    self.onRecordingStateChanged?(false)
+                }
+            }
+
+            if error == nil, let compData {
+                self.compositeTracerAndSave(rawURL: outputFileURL, compData: compData)
+            } else {
+                try? FileManager.default.removeItem(at: outputFileURL)
+            }
+        }
     }
     
     private func compositeTracerAndSave(rawURL: URL, compData: CompositeData) {
