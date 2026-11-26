@@ -17,14 +17,59 @@ import UIKit
 import Photos
 
 class MeasurementViewModel: ObservableObject {
+    static let supportedClubs: [String] = ["Driver", "3W", "5W", "7I", "9I", "PW", "SW"]
+
+    nonisolated struct TracerRevealSchedule: Equatable {
+        let startReferenceTime: TimeInterval
+        let totalDuration: Double
+        let climbDuration: Double
+        let startRatio: CGFloat
+        let apexRatio: CGFloat
+
+        func isCompleted(at referenceTime: TimeInterval) -> Bool {
+            referenceTime - startReferenceTime >= totalDuration
+        }
+
+        func progress(at referenceTime: TimeInterval) -> CGFloat {
+            let elapsed = referenceTime - startReferenceTime
+            if elapsed <= 0 {
+                return startRatio
+            }
+            if elapsed >= totalDuration {
+                return 1.0
+            }
+            if elapsed <= climbDuration {
+                // インパクト直後の鋭いレーザー急上昇（一気に最高到達点へ駆け上がる）
+                let u = min(1.0, max(0.0, elapsed / max(climbDuration, 0.01)))
+                let eased = 1.0 - pow(1.0 - u, 2.8)
+                let p = startRatio + (apexRatio - startRatio) * CGFloat(eased)
+                return min(1.0, max(startRatio, p))
+            } else {
+                // 頂点ヘアピンから重力に従ってゆっくりフェアウェイへ落下する滞空フェーズ
+                let descentDuration = max(0.3, totalDuration - climbDuration)
+                let u = min(1.0, max(0.0, (elapsed - climbDuration) / descentDuration))
+                let eased = 0.38 * u + 0.62 * u * u
+                let p = apexRatio + (1.0 - apexRatio) * CGFloat(eased)
+                return min(1.0, max(startRatio, p))
+            }
+        }
+    }
+
     @Published var hintText: String = "カメラをボールに向けてください"
     @Published var phase: TrackingPhase = .idle
     @Published var metrics = ShotMetrics()
     @Published var tracerPointsNormalized: [CGPoint] = []
     @Published var isTapEnabled: Bool = true
     @Published var aimPointNormalized: CGPoint? = nil
-    @Published var selectedClub: String = "Toy/Indoor" {
-        didSet { updateClubPhysics() }
+    @Published var selectedClub: String = "Driver"
+    @Published var showMetricsOverlay: Bool = true
+    @Published private(set) var tracerRevealSchedule: TracerRevealSchedule? = nil
+    @Published private(set) var recoveredVideos: [CameraManager.RecoveredVideoItem] = []
+    @Published private(set) var resavingVideoPaths: Set<String> = []
+
+    var tracerRevealProgress: CGFloat {
+        guard let schedule = tracerRevealSchedule else { return 1.0 }
+        return schedule.progress(at: Date().timeIntervalSinceReferenceDate)
     }
     
     @Published var isRecording: Bool = false
@@ -33,11 +78,85 @@ class MeasurementViewModel: ObservableObject {
     @Published var currentZoomScale: CGFloat = 1.0
     
     private(set) var lockedBallCenter: CGPoint? = nil
-    private var isContinuousAutoMode = false
+    private(set) var armedRecordingURL: URL? = nil
+    private(set) var isContinuousAutoMode = false
     private var isWaitingToSearchForNextBall = false
     private let autoSearchPoint = CGPoint(x: 0.5, y: 0.65)
     private var videoShotTime: Double = 0.0
     private var simulatedHangTime: Double = 5.5 // 物理シミュレーションによる実際の滞空時間を保持
+    private var tracerRevealCompletionTask: Task<Void, Never>? = nil
+    private let recoveryDirectoryURL: URL?
+    private let photoLibrarySaver: (URL, @escaping (Bool, String?) -> Void) -> Void
+    struct ImpactBurstGate {
+        private(set) var burstUntil: CMTime = .invalid
+        private(set) var canTriggerOriginBurst: Bool = true
+        private(set) var canTriggerTrackerBurst: Bool = false
+        private var originStableFrames: Int = 0
+        private var trackerStableFrames: Int = 0
+
+        func isBurstActive(at time: CMTime) -> Bool {
+            burstUntil.isValid && CMTimeCompare(time, burstUntil) <= 0
+        }
+
+        mutating func resetTrackerStability() {
+            canTriggerTrackerBurst = false
+            trackerStableFrames = 0
+        }
+
+        mutating func evaluate(
+            at presentationTime: CMTime,
+            duration: CMTime,
+            originColorDiff: Float,
+            trackerColorDiff: Float,
+            hasTrackerColorSample: Bool
+        ) -> Bool {
+            if isBurstActive(at: presentationTime) {
+                // バースト中は両条件を非武装に保ち、バースト中に原点色が変化しても終了直後に再発火させない
+                canTriggerOriginBurst = false
+                canTriggerTrackerBurst = false
+                originStableFrames = 0
+                trackerStableFrames = 0
+                return false
+            }
+
+            if originColorDiff < 0.007 {
+                originStableFrames += 1
+                if originStableFrames >= 2 {
+                    canTriggerOriginBurst = true
+                }
+            } else {
+                originStableFrames = 0
+            }
+
+            if hasTrackerColorSample && trackerColorDiff < 0.025 {
+                trackerStableFrames += 1
+                if trackerStableFrames >= 4 {
+                    canTriggerTrackerBurst = true
+                }
+            } else {
+                trackerStableFrames = 0
+            }
+
+            let shouldTriggerOrigin =
+                canTriggerOriginBurst && originColorDiff >= 0.010
+            let shouldTriggerTracker =
+                canTriggerTrackerBurst &&
+                hasTrackerColorSample &&
+                trackerColorDiff >= 0.08
+
+            guard shouldTriggerOrigin || shouldTriggerTracker else {
+                return false
+            }
+
+            canTriggerOriginBurst = false
+            canTriggerTrackerBurst = false
+            originStableFrames = 0
+            trackerStableFrames = 0
+            burstUntil = CMTimeAdd(presentationTime, duration)
+            return true
+        }
+    }
+
     private struct TimedTrackedPoint {
         let point: CGPoint
         let presentationTime: CMTime
@@ -45,13 +164,13 @@ class MeasurementViewModel: ObservableObject {
     private var liveTrackedSamples: [TimedTrackedPoint] = []
     private var activeVideoNominalFPS: Double = 60.0
     
-    // 参考動画風のマゼンタスタイル
-    let tracerColor: Color = Color(red: 0.9, green: 0.1, blue: 0.4) // マゼンタレッド
-    let tracerOpacity: Double = 0.90
-    let tracerWidth: CGFloat = 8.0
-    let tracerGlowWidth: CGFloat = 16.0
-    let tracerGlowOpacity: Double = 0.4
-    let tracerGlowBlur: CGFloat = 6.0
+    // ツアー中継風スカーレットレッド・レーザー弾道スタイル
+    let tracerColor: Color = Color(red: 0.95, green: 0.11, blue: 0.08)
+    let tracerOpacity: Double = 0.94
+    let tracerWidth: CGFloat = 15.0
+    let tracerGlowWidth: CGFloat = 18.0
+    let tracerGlowOpacity: Double = 0.24
+    let tracerGlowBlur: CGFloat = 4.5
 
     enum TrackingPhase: String {
         case idle = "IDLE"
@@ -61,50 +180,285 @@ class MeasurementViewModel: ObservableObject {
         case waitingForNextBall = "NEXT BALL"
     }
 
-    struct ShotMetrics {
+    nonisolated struct ShotMetrics: Equatable {
         var carryYards: Double = 0
         var launchDeg: Double = 0
         var directionDeg: Double = 0
         var ballSpeedMS: Double = 0
         var apexFeet: Double = 0
     }
-    
-    private struct ClubTrajectoryProfile {
-        // インパクト直後の直線区間
-        let laserDuration: CGFloat
 
-        // 直線区間の上方向への伸び
-        let laserVerticalScale: CGFloat
+    nonisolated static func speedAndLaunchText(
+        speedMS: Double,
+        launchDeg: Double
+    ) -> String {
+        String(format: "SPEED %.1f m/s  /  LAUNCH %.1f°", speedMS, launchDeg)
+    }
 
-        // 頂点へ移行するまでの時間
-        let climbDuration: CGFloat
+    nonisolated static func apexText(apexFeet: Double) -> String {
+        String(format: "APEX %.0f ft", apexFeet)
+    }
 
-        // 頂点までの追加上昇量に掛ける倍率
-        let additionalRiseScale: CGFloat
+    nonisolated static func carryText(carryYards: Double) -> String {
+        String(format: "CARRY %.0f yds", carryYards)
+    }
 
-        // 頂点までの最低上昇量
-        let minimumAdditionalRise: CGFloat
+    nonisolated struct BallisticSimulationInput {
+        let measuredPoints: [CGPoint]
+        let measuredDurationSeconds: Double
+        let club: String
+        var horizontalFOVDegrees: Double = 68.0
+        var zoomScale: CGFloat = 1.0
+        var isPortraitSpace: Bool = false
+    }
 
-        // 頂点までの最大上昇量
-        let maximumAdditionalRise: CGFloat
+    nonisolated struct BallisticSimulationResult {
+        let trajectoryPoints: [CGPoint]
+        let metrics: ShotMetrics
+        let hangTimeSeconds: Double
+    }
 
-        // 頂点後の落下加速度
-        let fallGravity: CGFloat
-
-        // 横方向の伸び
-        let horizontalScale: CGFloat
-
-        // 頂点へ向かう横方向の減速率
-        let climbHorizontalRate: CGFloat
-
-        // 頂点後の横方向の減速率
-        let fallHorizontalRate: CGFloat
+    private struct ClubCalibrationSpec {
+        let baseSpeed: Double
+        let minSpeed: Double
+        let maxSpeed: Double
+        let baseLaunchDeg: Double
+        let minLaunchDeg: Double
+        let maxLaunchDeg: Double
+        let spinRPM: Double
+        let baseCd: Double
     }
 
     private struct LumaFrame {
         let width: Int
         let height: Int
         let values: [UInt8]
+    }
+
+    nonisolated struct BallCoreGrid {
+        static let size: Int = 44
+        let rgb: [UInt8] // length = size * size * 3
+
+        func pixel(x: Int, y: Int) -> (r: Float, g: Float, b: Float, luma: Float) {
+            let idx = (y * Self.size + x) * 3
+            let r = Float(rgb[idx])
+            let g = Float(rgb[idx + 1])
+            let b = Float(rgb[idx + 2])
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b
+            return (r, g, b, luma)
+        }
+    }
+
+    nonisolated struct BallCoreEvaluation {
+        let minCoreDiff: Float
+        let trimmedRingDiff: Float
+        let coreGoneThreshold: Float
+        let isCoreMissingNow: Bool
+        let isBackgroundStationary: Bool
+        let didJustVanish: Bool
+        let consecutiveMissingStationaryFrames: Int
+        let isConfirmedDisappearance: Bool
+    }
+
+    nonisolated struct BallCoreMonitor {
+        private(set) var isInitialized: Bool = false
+        private(set) var coreCenterX: Int = 22
+        private(set) var coreCenterY: Int = 22
+        private(set) var initialBallContrast: Float = 0.20
+        private var initialGrid: BallCoreGrid?
+        private var cleanRingGrid: BallCoreGrid?
+        private var baselineCoreDiff: Float = 0.008
+        private(set) var stablePresentFrames: Int = 0
+        private var wasMissingPrevFrame: Bool = false
+        private(set) var consecutiveMissingFrames: Int = 0
+        private(set) var consecutiveMissingStationaryFrames: Int = 0
+        private var transientRingTransitAllowance: Int = 0
+        private(set) var lastIntactPts: CMTime = .invalid
+
+        mutating func evaluate(
+            grid: BallCoreGrid,
+            at presentationTime: CMTime
+        ) -> BallCoreEvaluation {
+            let n = BallCoreGrid.size
+            if !isInitialized {
+                var bestCX = n / 2
+                var bestCY = n / 2
+                var bestScore: Float = -Float.infinity
+                var bestContrast: Float = 0.15
+
+                for cy in 12...(n - 13) {
+                    for cx in 12...(n - 13) {
+                        let dist = hypot(Float(cx - n / 2), Float(cy - n / 2))
+                        guard dist <= 11.0 else { continue }
+
+                        var cR: Float = 0, cG: Float = 0, cB: Float = 0, cL: Float = 0
+                        var cCount: Float = 0
+                        for dy in -3...3 {
+                            for dx in -3...3 {
+                                let px = grid.pixel(x: cx + dx, y: cy + dy)
+                                cR += px.r; cG += px.g; cB += px.b; cL += px.luma
+                                cCount += 1
+                            }
+                        }
+                        cR /= cCount; cG /= cCount; cB /= cCount; cL /= cCount
+
+                        var rR: Float = 0, rG: Float = 0, rB: Float = 0, rL: Float = 0
+                        var rCount: Float = 0
+                        for dy in -8...8 {
+                            for dx in -8...8 {
+                                let cheb = max(abs(dx), abs(dy))
+                                guard cheb >= 6 && cheb <= 8 else { continue }
+                                let px = grid.pixel(x: cx + dx, y: cy + dy)
+                                rR += px.r; rG += px.g; rB += px.b; rL += px.luma
+                                rCount += 1
+                            }
+                        }
+                        rR /= max(rCount, 1); rG /= max(rCount, 1); rB /= max(rCount, 1); rL /= max(rCount, 1)
+
+                        let colorDiff = (abs(cR - rR) + abs(cG - rG) + abs(cB - rB)) / 3.0
+                        let brightDiff = max(0.0, cL - rL)
+                        let score = colorDiff + brightDiff * 0.65 - dist * 1.4
+                        if score > bestScore {
+                            bestScore = score
+                            bestCX = cx
+                            bestCY = cy
+                            bestContrast = max(0.08, (colorDiff + brightDiff * 0.5) / 255.0)
+                        }
+                    }
+                }
+
+                coreCenterX = bestCX
+                coreCenterY = bestCY
+                initialBallContrast = bestContrast
+                initialGrid = grid
+                cleanRingGrid = grid
+                isInitialized = true
+                stablePresentFrames = 1
+                lastIntactPts = presentationTime
+                return BallCoreEvaluation(
+                    minCoreDiff: 0.0,
+                    trimmedRingDiff: 0.0,
+                    coreGoneThreshold: max(0.042, min(0.095, bestContrast * 0.22)),
+                    isCoreMissingNow: false,
+                    isBackgroundStationary: true,
+                    didJustVanish: false,
+                    consecutiveMissingStationaryFrames: 0,
+                    isConfirmedDisappearance: false
+                )
+            }
+
+            guard let initGrid = initialGrid, let ringRef = cleanRingGrid else {
+                return BallCoreEvaluation(
+                    minCoreDiff: 0.0,
+                    trimmedRingDiff: 0.0,
+                    coreGoneThreshold: 0.06,
+                    isCoreMissingNow: false,
+                    isBackgroundStationary: true,
+                    didJustVanish: false,
+                    consecutiveMissingStationaryFrames: 0,
+                    isConfirmedDisappearance: false
+                )
+            }
+
+            // 1. ±4セル（カメラ微振動許容）での 7x7 ボールコアテンプレート最小SAD
+            var minCoreDiff: Float = Float.infinity
+            for shiftY in -4...4 {
+                let targetCY = coreCenterY + shiftY
+                guard targetCY - 3 >= 0 && targetCY + 3 < n else { continue }
+                for shiftX in -4...4 {
+                    let targetCX = coreCenterX + shiftX
+                    guard targetCX - 3 >= 0 && targetCX + 3 < n else { continue }
+                    var sadSum: Float = 0.0
+                    for uY in -3...3 {
+                        for uX in -3...3 {
+                            let curPx = grid.pixel(x: targetCX + uX, y: targetCY + uY)
+                            let refPx = initGrid.pixel(x: coreCenterX + uX, y: coreCenterY + uY)
+                            sadSum += abs(curPx.r - refPx.r) + abs(curPx.g - refPx.g) + abs(curPx.b - refPx.b)
+                        }
+                    }
+                    let sad = sadSum / (49.0 * 765.0)
+                    if sad < minCoreDiff {
+                        minCoreDiff = sad
+                    }
+                }
+            }
+
+            // 2. 外周リング（ボール中心から距離14セル以上）の下位60%トリム平均差分
+            // アドレス時のクラブヘッド侵入や打撃後のティー飛散（一部の変化）に影響されず、カメラパン・遮蔽のみを検知
+            var ringDiffs: [Float] = []
+            ringDiffs.reserveCapacity(800)
+            for y in stride(from: 0, to: n, by: 2) {
+                for x in stride(from: 0, to: n, by: 2) {
+                    let cheb = max(abs(x - coreCenterX), abs(y - coreCenterY))
+                    guard cheb >= 14 else { continue }
+                    let curPx = grid.pixel(x: x, y: y)
+                    let r1 = ringRef.pixel(x: x, y: y)
+                    let r0 = initGrid.pixel(x: x, y: y)
+                    let d1 = (abs(curPx.r - r1.r) + abs(curPx.g - r1.g) + abs(curPx.b - r1.b)) / 765.0
+                    let d0 = (abs(curPx.r - r0.r) + abs(curPx.g - r0.g) + abs(curPx.b - r0.b)) / 765.0
+                    ringDiffs.append(min(d1, d0))
+                }
+            }
+            ringDiffs.sort()
+            let trimCount = max(1, Int(Float(ringDiffs.count) * 0.60))
+            var ringSum: Float = 0.0
+            for i in 0..<trimCount { ringSum += ringDiffs[i] }
+            let trimmedRingDiff = ringSum / Float(trimCount)
+
+            let coreGoneThreshold = max(
+                0.042,
+                min(0.095, max(baselineCoreDiff * 3.2, initialBallContrast * 0.22))
+            )
+
+            let isCoreIntact = minCoreDiff < coreGoneThreshold * 0.78
+            if isCoreIntact {
+                baselineCoreDiff = min(0.025, max(0.005, baselineCoreDiff * 0.85 + minCoreDiff * 0.15))
+                stablePresentFrames += 1
+                lastIntactPts = presentationTime
+                if trimmedRingDiff < 0.022 && stablePresentFrames.isMultiple(of: 8) {
+                    cleanRingGrid = grid
+                }
+            }
+
+            let isCoreMissingNow = (stablePresentFrames >= 5) && (minCoreDiff >= coreGoneThreshold)
+            let isBackgroundStationary =
+                trimmedRingDiff < 0.048 &&
+                minCoreDiff >= max(trimmedRingDiff * 1.75, coreGoneThreshold)
+
+            let didJustVanish = isCoreMissingNow && !wasMissingPrevFrame
+            wasMissingPrevFrame = isCoreMissingNow
+
+            if isCoreMissingNow {
+                consecutiveMissingFrames += 1
+                if isBackgroundStationary {
+                    consecutiveMissingStationaryFrames += 1
+                    transientRingTransitAllowance = 1
+                } else if consecutiveMissingFrames <= 2 || transientRingTransitAllowance > 0 {
+                    // インパクト直後1〜2フレームのクラブヘッド通過中はリセットせず待機
+                    transientRingTransitAllowance = max(0, transientRingTransitAllowance - 1)
+                } else {
+                    // カメラが大きく動いた／人が前を横切った場合は誤発火防止のためリセット
+                    consecutiveMissingStationaryFrames = 0
+                }
+            } else {
+                consecutiveMissingFrames = 0
+                consecutiveMissingStationaryFrames = 0
+                transientRingTransitAllowance = 0
+            }
+
+            let isConfirmedDisappearance = consecutiveMissingStationaryFrames >= 6
+
+            return BallCoreEvaluation(
+                minCoreDiff: minCoreDiff,
+                trimmedRingDiff: trimmedRingDiff,
+                coreGoneThreshold: coreGoneThreshold,
+                isCoreMissingNow: isCoreMissingNow,
+                isBackgroundStationary: isBackgroundStationary,
+                didJustVanish: didJustVanish,
+                consecutiveMissingStationaryFrames: consecutiveMissingStationaryFrames,
+                isConfirmedDisappearance: isConfirmedDisappearance
+            )
+        }
     }
 
     private struct CoreMLFlightDetection {
@@ -117,19 +471,7 @@ class MeasurementViewModel: ObservableObject {
     private var currentVideoURL: URL?
     private var activeExportVideoURLs: Set<URL> = []
     private var videoAnalysisTask: Task<Void, Never>?
-    
-    // =====================================================================
-    // ★ 物理幾何学定数 (ゴルフボール仕様 & 空力定数)
-    // =====================================================================
-    private let g: Double = 9.80665      // 重力加速度 (m/s^2)
-    private let rho: Double = 1.204      // 常温時の空気密度 (kg/m^3)
-    private let mass: Double = 0.04593   // 公認球の規格重量 (kg)
-    private let r: Double = 0.021335     // 公認球の規格半径 (m)
-    private var area: Double { .pi * r * r }
-    
-    private var targetCd: Double = 0.22  // 空力抗力係数 (Cd値)
-    private var expectedSpin: Double = 3000.0 // 推定初期スピン量 (rpm)
-    private var spinDecayRate: Double = 12.0 // スピン減衰定数 (秒)
+
     private lazy var golfBallDetector: VNCoreMLModel? = {
         guard let modelURL = Bundle.main.url(
             forResource: "MyObjectDetector 5",
@@ -149,167 +491,482 @@ class MeasurementViewModel: ObservableObject {
         }
     }()
 
-    init() {
+    init(
+        recoveryDirectoryURL: URL? = nil,
+        photoLibrarySaver: ((URL, @escaping (Bool, String?) -> Void) -> Void)? = nil
+    ) {
+        self.recoveryDirectoryURL = recoveryDirectoryURL
+        self.photoLibrarySaver = photoLibrarySaver ?? Self.defaultSaveVideoToPhotos
         setupCallbacks()
-        updateClubPhysics()
+        refreshRecoveredVideos()
     }
 
     deinit {
+        tracerRevealCompletionTask?.cancel()
         videoAnalysisTask?.cancel()
         removeCurrentImportedVideo()
     }
 
-    private func updateClubPhysics() {
-        if selectedClub == "Toy/Indoor" {
-            targetCd = 0.45; expectedSpin = 1000.0
-        } else if selectedClub == "Driver" {
-            targetCd = 0.21; expectedSpin = 2400.0
-        } else if selectedClub == "PW" || selectedClub == "SW" {
-            targetCd = 0.25; expectedSpin = 9000.0
-        } else if selectedClub == "9I" {
-            targetCd = 0.24; expectedSpin = 8000.0
-        } else if selectedClub.contains("W") {
-            targetCd = 0.22; expectedSpin = 3500.0
-        } else if selectedClub == "7I" {
-            targetCd = 0.23; expectedSpin = 6000.0
-        } else {
-            targetCd = 0.24; expectedSpin = 7500.0
+    func refreshRecoveredVideos() {
+        recoveredVideos = CameraManager.listRecoveredVideos(in: recoveryDirectoryURL)
+    }
+
+    func resaveRecoveredVideo(
+        _ item: CameraManager.RecoveredVideoItem,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        guard !resavingVideoPaths.contains(item.id) else {
+            completion?(false)
+            return
+        }
+        guard FileManager.default.fileExists(atPath: item.url.path),
+              CameraManager.fileSize(at: item.url) > 0 else {
+            refreshRecoveredVideos()
+            hintText = "対象の動画ファイルが見つかりません"
+            completion?(false)
+            return
+        }
+
+        resavingVideoPaths.insert(item.id)
+        saveToPhotos(url: item.url) { [weak self] saved, failureMessage in
+            let handleResult = {
+                guard let self else {
+                    completion?(saved)
+                    return
+                }
+                self.resavingVideoPaths.remove(item.id)
+                if saved {
+                    try? FileManager.default.removeItem(at: item.url)
+                    self.refreshRecoveredVideos()
+                    self.hintText = "退避した動画をカメラロールに再保存しました！"
+                    completion?(true)
+                } else {
+                    self.refreshRecoveredVideos()
+                    let base = failureMessage ?? "再保存に失敗しました"
+                    self.hintText = "\(base)（動画はアプリ内に保持されています）"
+                    completion?(false)
+                }
+            }
+            if Thread.isMainThread {
+                handleResult()
+            } else {
+                DispatchQueue.main.async(execute: handleResult)
+            }
         }
     }
-    
-    private func trajectoryProfile(
+
+    func finishTracerRevealImmediately() {
+        tracerRevealCompletionTask?.cancel()
+        tracerRevealCompletionTask = nil
+        if tracerRevealSchedule != nil {
+            tracerRevealSchedule = nil
+        }
+    }
+
+    func completeTracerRevealIfNeeded(at referenceTime: TimeInterval) {
+        guard let schedule = tracerRevealSchedule,
+              schedule.isCompleted(at: referenceTime) else {
+            return
+        }
+        finishTracerRevealImmediately()
+    }
+
+    private nonisolated static func clubCalibrationSpec(
         for club: String
-    ) -> ClubTrajectoryProfile {
+    ) -> ClubCalibrationSpec {
         switch club {
         case "Driver":
-            return ClubTrajectoryProfile(
-                laserDuration: 0.22,
-                laserVerticalScale: 0.78,
-                climbDuration: 0.62,
-                additionalRiseScale: 0.10,
-                minimumAdditionalRise: 0.07,
-                maximumAdditionalRise: 0.22,
-                fallGravity: 0.42,
-                horizontalScale: 1.00,
-                climbHorizontalRate: 0.80,
-                fallHorizontalRate: 0.75
+            return ClubCalibrationSpec(
+                baseSpeed: 64.0,
+                minSpeed: 48.0,
+                maxSpeed: 76.0,
+                baseLaunchDeg: 12.5,
+                minLaunchDeg: 8.5,
+                maxLaunchDeg: 18.0,
+                spinRPM: 2500.0,
+                baseCd: 0.212
             )
-
         case "3W":
-            return ClubTrajectoryProfile(
-                laserDuration: 0.20,
-                laserVerticalScale: 0.82,
-                climbDuration: 0.64,
-                additionalRiseScale: 0.11,
-                minimumAdditionalRise: 0.08,
-                maximumAdditionalRise: 0.23,
-                fallGravity: 0.44,
-                horizontalScale: 0.95,
-                climbHorizontalRate: 0.76,
-                fallHorizontalRate: 0.70
+            return ClubCalibrationSpec(
+                baseSpeed: 60.0,
+                minSpeed: 45.0,
+                maxSpeed: 71.0,
+                baseLaunchDeg: 13.5,
+                minLaunchDeg: 9.5,
+                maxLaunchDeg: 19.5,
+                spinRPM: 3400.0,
+                baseCd: 0.218
             )
-
         case "5W":
-            return ClubTrajectoryProfile(
-                laserDuration: 0.18,
-                laserVerticalScale: 0.86,
-                climbDuration: 0.67,
-                additionalRiseScale: 0.12,
-                minimumAdditionalRise: 0.09,
-                maximumAdditionalRise: 0.24,
-                fallGravity: 0.46,
-                horizontalScale: 0.90,
-                climbHorizontalRate: 0.72,
-                fallHorizontalRate: 0.66
+            return ClubCalibrationSpec(
+                baseSpeed: 57.0,
+                minSpeed: 42.0,
+                maxSpeed: 67.0,
+                baseLaunchDeg: 15.0,
+                minLaunchDeg: 11.0,
+                maxLaunchDeg: 21.5,
+                spinRPM: 4200.0,
+                baseCd: 0.224
             )
-
         case "7I":
-            return ClubTrajectoryProfile(
-                laserDuration: 0.16,
-                laserVerticalScale: 0.94,
-                climbDuration: 0.68,
-                additionalRiseScale: 0.14,
-                minimumAdditionalRise: 0.11,
-                maximumAdditionalRise: 0.27,
-                fallGravity: 0.50,
-                horizontalScale: 0.82,
-                climbHorizontalRate: 0.66,
-                fallHorizontalRate: 0.58
+            return ClubCalibrationSpec(
+                baseSpeed: 49.0,
+                minSpeed: 35.0,
+                maxSpeed: 59.0,
+                baseLaunchDeg: 18.5,
+                minLaunchDeg: 13.5,
+                maxLaunchDeg: 24.5,
+                spinRPM: 6200.0,
+                baseCd: 0.235
             )
-
         case "9I":
-            return ClubTrajectoryProfile(
-                laserDuration: 0.14,
-                laserVerticalScale: 1.00,
-                climbDuration: 0.70,
-                additionalRiseScale: 0.16,
-                minimumAdditionalRise: 0.13,
-                maximumAdditionalRise: 0.29,
-                fallGravity: 0.54,
-                horizontalScale: 0.74,
-                climbHorizontalRate: 0.60,
-                fallHorizontalRate: 0.52
+            return ClubCalibrationSpec(
+                baseSpeed: 43.5,
+                minSpeed: 30.0,
+                maxSpeed: 53.0,
+                baseLaunchDeg: 22.5,
+                minLaunchDeg: 17.0,
+                maxLaunchDeg: 28.5,
+                spinRPM: 7800.0,
+                baseCd: 0.245
             )
-
         case "PW":
-            return ClubTrajectoryProfile(
-                laserDuration: 0.12,
-                laserVerticalScale: 1.08,
-                climbDuration: 0.72,
-                additionalRiseScale: 0.18,
-                minimumAdditionalRise: 0.15,
-                maximumAdditionalRise: 0.31,
-                fallGravity: 0.58,
-                horizontalScale: 0.66,
-                climbHorizontalRate: 0.54,
-                fallHorizontalRate: 0.46
+            return ClubCalibrationSpec(
+                baseSpeed: 39.0,
+                minSpeed: 24.0,
+                maxSpeed: 48.0,
+                baseLaunchDeg: 25.5,
+                minLaunchDeg: 19.5,
+                maxLaunchDeg: 32.0,
+                spinRPM: 8800.0,
+                baseCd: 0.255
             )
-
         case "SW":
-            return ClubTrajectoryProfile(
-                laserDuration: 0.10,
-                laserVerticalScale: 1.15,
-                climbDuration: 0.74,
-                additionalRiseScale: 0.20,
-                minimumAdditionalRise: 0.17,
-                maximumAdditionalRise: 0.33,
-                fallGravity: 0.62,
-                horizontalScale: 0.58,
-                climbHorizontalRate: 0.48,
-                fallHorizontalRate: 0.40
+            return ClubCalibrationSpec(
+                baseSpeed: 33.0,
+                minSpeed: 16.0,
+                maxSpeed: 42.0,
+                baseLaunchDeg: 29.0,
+                minLaunchDeg: 22.0,
+                maxLaunchDeg: 36.0,
+                spinRPM: 9500.0,
+                baseCd: 0.265
             )
-
-        case "Toy/Indoor":
-            return ClubTrajectoryProfile(
-                laserDuration: 0.10,
-                laserVerticalScale: 0.90,
-                climbDuration: 0.45,
-                additionalRiseScale: 0.10,
-                minimumAdditionalRise: 0.06,
-                maximumAdditionalRise: 0.18,
-                fallGravity: 0.65,
-                horizontalScale: 0.55,
-                climbHorizontalRate: 0.50,
-                fallHorizontalRate: 0.42
-            )
-
         default:
-            return ClubTrajectoryProfile(
-                laserDuration: 0.16,
-                laserVerticalScale: 0.90,
-                climbDuration: 0.60,
-                additionalRiseScale: 0.12,
-                minimumAdditionalRise: 0.08,
-                maximumAdditionalRise: 0.24,
-                fallGravity: 0.50,
-                horizontalScale: 0.85,
-                climbHorizontalRate: 0.65,
-                fallHorizontalRate: 0.60
+            return ClubCalibrationSpec(
+                baseSpeed: 49.0,
+                minSpeed: 35.0,
+                maxSpeed: 59.0,
+                baseLaunchDeg: 18.5,
+                minLaunchDeg: 13.5,
+                maxLaunchDeg: 24.5,
+                spinRPM: 6200.0,
+                baseCd: 0.235
             )
         }
+    }
+
+    nonisolated static func simulate3DLaserTrajectory(
+        _ input: BallisticSimulationInput
+    ) -> BallisticSimulationResult {
+        guard let firstPt = input.measuredPoints.first else {
+            return BallisticSimulationResult(
+                trajectoryPoints: [],
+                metrics: ShotMetrics(),
+                hangTimeSeconds: 0.0
+            )
+        }
+
+        guard input.measuredPoints.count >= 2,
+              let lastPt = input.measuredPoints.last else {
+            let fallback = [
+                firstPt,
+                CGPoint(x: firstPt.x, y: max(0.0, firstPt.y - 0.02))
+            ]
+            return BallisticSimulationResult(
+                trajectoryPoints: fallback,
+                metrics: ShotMetrics(),
+                hangTimeSeconds: 1.0
+            )
+        }
+
+        let dtMeasured = max(1.0 / 240.0, min(0.50, input.measuredDurationSeconds))
+        let rawVx = Double(lastPt.x - firstPt.x) / dtMeasured
+        let rawVy = Double(firstPt.y - lastPt.y) / dtMeasured
+
+        // 1. カメラ実画角（FOV）＆ズーム倍率に基づく視角速度キャリブレーション
+        let fovDeg = min(110.0, max(35.0, input.horizontalFOVDegrees))
+        let zoom = max(1.0, Double(input.zoomScale))
+        let tanHalfLong = tan((fovDeg * .pi / 180.0) / 2.0) / zoom
+        let tanHalfX = input.isPortraitSpace ? (tanHalfLong * 9.0 / 16.0) : tanHalfLong
+        let tanHalfY = input.isPortraitSpace ? tanHalfLong : (tanHalfLong * 9.0 / 16.0)
+
+        let omegaX = min(1.6, max(-1.6, rawVx * 2.0 * tanHalfX))
+        let omegaY = min(1.8, max(0.08, rawVy * 2.0 * tanHalfY))
+        let omegaMag = hypot(omegaX, omegaY)
+
+        // 2. 番手プロファイル × 視角速度による初期3D弾道条件の推定
+        let spec = clubCalibrationSpec(for: input.club)
+        let speedFactor = min(1.20, max(0.70, 0.72 + 0.28 * (omegaMag / 0.68)))
+        let ballSpeedMS = min(spec.maxSpeed, max(spec.minSpeed, spec.baseSpeed * speedFactor))
+
+        let launchDeltaDeg = min(6.0, max(-5.0, (omegaY - 0.68) * 9.0))
+        let launchDeg = min(spec.maxLaunchDeg, max(spec.minLaunchDeg, spec.baseLaunchDeg + launchDeltaDeg))
+        let launchRad = launchDeg * .pi / 180.0
+
+        let azimuthRad = min(
+            14.0 * .pi / 180.0,
+            max(-14.0 * .pi / 180.0, atan2(omegaX, max(omegaY, 0.08)) * 0.35)
+        )
+        let directionDeg = azimuthRad * 180.0 / .pi
+        let spinTilt = min(
+            12.0 * .pi / 180.0,
+            max(-12.0 * .pi / 180.0, azimuthRad * 0.45)
+        )
+
+        // 3. 公認ゴルフボール3D空力シミュレーション（重力 + 空気抵抗 + マグヌス揚力）
+        let g = 9.80665
+        let rho = 1.204
+        let mass = 0.04593
+        let radius = 0.021335
+        let area = Double.pi * radius * radius
+        let aeroConst = 0.5 * rho * area / mass
+        let omegaSpin0 = spec.spinRPM * 2.0 * .pi / 60.0
+
+        struct State3D {
+            let t: Double
+            let x: Double
+            let y: Double
+            let z: Double
+            let vx: Double
+            let vy: Double
+            let vz: Double
+        }
+
+        let dt = 1.0 / 120.0
+        var t = 0.0
+        var x = 0.0
+        var y = 0.0
+        var z = 0.0
+        var vx = ballSpeedMS * cos(launchRad) * sin(azimuthRad)
+        var vy = ballSpeedMS * sin(launchRad)
+        var vz = ballSpeedMS * cos(launchRad) * cos(azimuthRad)
+
+        var samples: [State3D] = [
+            State3D(t: 0.0, x: 0.0, y: 0.0, z: 0.0, vx: vx, vy: vy, vz: vz)
+        ]
+        var maxY3D = 0.0
+
+        for _ in 1...960 {
+            let prevT = t
+            let prevX = x
+            let prevY = y
+            let prevZ = z
+
+            let v = max(hypot(vx, hypot(vy, vz)), 0.5)
+            let vh = max(hypot(vx, vz), 0.1)
+            let omegaSpin = omegaSpin0 * exp(-t / 14.0)
+            let spinRatio = (radius * omegaSpin) / max(v, 1.0)
+
+            let cl = min(0.33, 0.065 + (0.40 * spinRatio) / (0.22 + spinRatio))
+            let cd = spec.baseCd + 0.12 * spinRatio * spinRatio
+
+            let dragFactor = aeroConst * cd * v
+            let axDrag = -dragFactor * vx
+            let ayDrag = -dragFactor * vy
+            let azDrag = -dragFactor * vz
+
+            let liftMag = aeroConst * cl * v
+            let ayLift = liftMag * vh * cos(spinTilt)
+            let azLift = -liftMag * vy * (vz / vh) * cos(spinTilt)
+            let axLift = liftMag * v * sin(spinTilt) * 0.35
+
+            let ax = axDrag + axLift
+            let ay = ayDrag + ayLift - g
+            let az = azDrag + azLift
+
+            vx += ax * dt
+            vy += ay * dt
+            vz = max(0.5, vz + az * dt)
+
+            t += dt
+            x += vx * dt
+            y += vy * dt
+            z += vz * dt
+
+            if y > maxY3D {
+                maxY3D = y
+            }
+
+            if t > 0.35 && y <= 0.0 {
+                let denom = max(prevY - y, 1e-6)
+                let frac = min(1.0, max(0.0, prevY / denom))
+                let landT = prevT + frac * dt
+                let landX = prevX + frac * (x - prevX)
+                let landZ = prevZ + frac * (z - prevZ)
+                samples.append(
+                    State3D(t: landT, x: landX, y: 0.0, z: landZ, vx: vx, vy: vy, vz: vz)
+                )
+                break
+            }
+
+            samples.append(
+                State3D(t: t, x: x, y: y, z: z, vx: vx, vy: vy, vz: vz)
+            )
+        }
+
+        let landState = samples.last!
+        let carryMeters = hypot(landState.x, landState.z)
+        let carryYards = max(5.0, min(340.0, carryMeters * 1.09361))
+        let apexFeet = max(1.0, min(190.0, maxY3D * 3.28084))
+        let hangTimeSeconds = min(6.5, max(1.2, landState.t))
+
+        // 4. 3Dピンホール透視投影によるレーザー弾道 2D 正規化スクリーン射影
+        // 後方ダウンザライン視点の実効奥行き圧縮 W = 1 + ΔZ / Dp (Dp = 13.5m) により、
+        // 打ち出し直後は一直線のレーザーとして伸び、最高到達点で鋭くヘアピン状に折り返し、
+        // 遠方フェアウェイへほぼ垂直に急降下するツアー中継シルエットを形成する。
+        let perspectiveDepthMeters = 13.5
+        let targetAnchorTime = min(dtMeasured, landState.t * 0.18)
+        var mIdx = 0
+        for (idx, s) in samples.enumerated() where s.t <= targetAnchorTime {
+            mIdx = idx
+        }
+        mIdx = min(mIdx, max(0, samples.count - 3))
+        let anchor = samples[mIdx]
+
+        let y0 = Double(firstPt.y)
+        let xm = Double(lastPt.x)
+        let ym = Double(lastPt.y)
+
+        let dZLand = max(landState.z - anchor.z, 5.0)
+        let wLand = 1.0 + dZLand / perspectiveDepthMeters
+        let distRatio = landState.z / (landState.z + perspectiveDepthMeters)
+
+        let fairwayLift = min(0.36, max(0.10, max(0.0, y0 - 0.48) * 0.82))
+        let yLandTarget = min(0.90, max(0.32, y0 - fairwayLift * distRatio))
+
+        let normApex = min(1.30, max(0.28, maxY3D / 26.0))
+        let desiredRise = 0.28 + 0.36 * normApex
+        let minCeiling = min(0.10, max(0.04, ym - 0.03))
+        let yApexTarget = max(
+            minCeiling,
+            min(ym - 0.03, min(yLandTarget - 0.08, y0 - desiredRise))
+        )
+
+        let tailIndices = Array((mIdx + 1)..<samples.count)
+        var gVals: [Double] = []
+        var bVals: [Double] = []
+        gVals.reserveCapacity(tailIndices.count)
+        bVals.reserveCapacity(tailIndices.count)
+
+        var maxGIdx = 0
+        var maxGVal = -Double.infinity
+
+        for (localIdx, sampleIdx) in tailIndices.enumerated() {
+            let s = samples[sampleIdx]
+            let dY = s.y - anchor.y
+            let dZ = max(0.0, s.z - anchor.z)
+            let w = 1.0 + dZ / perspectiveDepthMeters
+
+            // g_k は τ=0 と着弾点の両方で 0 となり、上昇中は Dp による透視圧縮を受けた高さを表す
+            let gVal = (dY + anchor.y * (dZ / dZLand)) / w
+            let bVal = (ym - yLandTarget) * wLand * (dZ / (dZLand * w))
+
+            gVals.append(gVal)
+            bVals.append(bVal)
+            if gVal > maxGVal {
+                maxGVal = gVal
+                maxGIdx = localIdx
+            }
+        }
+
+        var ky: Double = 0.012
+        if !gVals.isEmpty {
+            ky = max(
+                0.002,
+                ((ym - yApexTarget) - bVals[maxGIdx]) / max(gVals[maxGIdx], 1e-4)
+            )
+            // 透視投影後のスクリーン頂点が正確に yApexTarget と一致するよう2回微調整
+            for _ in 0..<2 {
+                var bestIdx = maxGIdx
+                var bestRise = -Double.infinity
+                for i in gVals.indices {
+                    let rise = ky * gVals[i] + bVals[i]
+                    if rise > bestRise {
+                        bestRise = rise
+                        bestIdx = i
+                    }
+                }
+                if gVals[bestIdx] > 1e-4 {
+                    ky = max(
+                        0.002,
+                        ((ym - yApexTarget) - bVals[bestIdx]) / gVals[bestIdx]
+                    )
+                }
+            }
+        }
+
+        let vzmSafe = max(anchor.vz, 1.0)
+        let upwardRate0 = max(
+            0.08,
+            ky * (anchor.vy + anchor.y * (vzmSafe / dZLand)) +
+                (ym - yLandTarget) * wLand * (vzmSafe / dZLand)
+        )
+        let measuredRise = max(0.008, Double(firstPt.y - lastPt.y))
+        let screenSlopeXY = min(
+            0.45,
+            max(-0.45, Double(lastPt.x - firstPt.x) / measuredRise)
+        )
+
+        var predictedPoints = input.measuredPoints
+        predictedPoints.reserveCapacity(input.measuredPoints.count + tailIndices.count / 2 + 2)
+
+        for (localIdx, sampleIdx) in tailIndices.enumerated() {
+            let isLastSample = (sampleIdx == samples.count - 1)
+            // 120Hz 積分結果を 60Hz 間隔でサンプリング（着弾終端点は必ず含める）
+            if !isLastSample && (localIdx % 2 == 1) {
+                continue
+            }
+
+            let s = samples[sampleIdx]
+            let dZ = max(0.0, s.z - anchor.z)
+            let w = 1.0 + dZ / perspectiveDepthMeters
+            let perspectiveProgress = min(1.0, max(0.0, (dZ / w) / max(dZLand / wLand, 1e-4)))
+
+            let predY = ym - (ky * gVals[localIdx] + bVals[localIdx])
+            let lateralLaser = screenSlopeXY * upwardRate0 * (dZ / (vzmSafe * w))
+            let lateralSpinCurve = sin(spinTilt) * 0.025 * pow(perspectiveProgress, 2.0)
+            let predX = xm + lateralLaser + lateralSpinCurve
+
+            if predX < -0.08 || predX > 1.08 || predY < -0.10 {
+                break
+            }
+
+            let pt = CGPoint(x: predX, y: min(0.96, predY))
+            if let prev = predictedPoints.last,
+               hypot(pt.x - prev.x, pt.y - prev.y) < 0.0008 && !isLastSample {
+                continue
+            }
+            predictedPoints.append(pt)
+        }
+
+        let resultMetrics = ShotMetrics(
+            carryYards: carryYards,
+            launchDeg: launchDeg,
+            directionDeg: directionDeg,
+            ballSpeedMS: ballSpeedMS,
+            apexFeet: apexFeet
+        )
+
+        return BallisticSimulationResult(
+            trajectoryPoints: predictedPoints,
+            metrics: resultMetrics,
+            hangTimeSeconds: hangTimeSeconds
+        )
     }
     
     func resetTracer() {
+        finishTracerRevealImmediately()
         videoAnalysisTask?.cancel()
         videoAnalysisTask = nil
         tracerPointsNormalized.removeAll()
@@ -327,6 +984,7 @@ class MeasurementViewModel: ObservableObject {
         aimPointNormalized = nil
         debugBoundingBoxNormalized = nil
         lockedBallCenter = nil
+        armedRecordingURL = nil
         videoShotTime = 0.0
         isContinuousAutoMode = false
         isWaitingToSearchForNextBall = false
@@ -339,7 +997,7 @@ class MeasurementViewModel: ObservableObject {
     }
 
     func armTracking(atPixelPoint point: CGPoint, in containerSize: CGSize = .zero) {
-        isContinuousAutoMode = false
+        finishTracerRevealImmediately()
         isWaitingToSearchForNextBall = false
         tracerPointsNormalized.removeAll()
         liveTrackedSamples.removeAll()
@@ -347,6 +1005,8 @@ class MeasurementViewModel: ObservableObject {
         metrics = ShotMetrics()
 
         if isVideoMode {
+            isContinuousAutoMode = false
+            armedRecordingURL = nil
             videoAnalysisTask?.cancel()
             videoAnalysisTask = nil
             DispatchQueue.main.async { [weak self] in
@@ -403,9 +1063,13 @@ class MeasurementViewModel: ObservableObject {
                 width: boxWidth,
                 height: boxHeight
             )
-            camera.armTracking(atPixelPoint: point)
             self.phase = .armed
-            self.hintText = "準備完了（手動ロック）"
+            self.hintText = self.isContinuousAutoMode
+                ? "位置を補正しました（連続モード継続）"
+                : "準備完了（手動ロック）"
+            let plannedURL = camera.armTracking(atPixelPoint: point)
+            self.armedRecordingURL = plannedURL ?? FileManager.default.temporaryDirectory
+                .appendingPathComponent("armed_\(UUID().uuidString).mp4")
         }
     }
 
@@ -441,11 +1105,11 @@ class MeasurementViewModel: ObservableObject {
             return
         }
 
-        tracerPointsNormalized.removeAll()
+        // 保存完了までの余韻中も現在のショット弾道アニメーションを画面上に残し、次の探索開始時にクリアする
         liveTrackedSamples.removeAll()
-        camera.pointsToDraw.removeAll()
         aimPointNormalized = nil
         lockedBallCenter = nil
+        armedRecordingURL = nil
         debugBoundingBoxNormalized = nil
         isWaitingToSearchForNextBall = true
         phase = .waitingForNextBall
@@ -459,7 +1123,13 @@ class MeasurementViewModel: ObservableObject {
             return
         }
 
+        finishTracerRevealImmediately()
+        tracerPointsNormalized.removeAll()
+        camera.pointsToDraw.removeAll()
+        metrics = ShotMetrics()
+
         isWaitingToSearchForNextBall = false
+        armedRecordingURL = nil
         phase = .searching
         hintText = "次のボールを探しています"
         camera.startAutoDetection(atNormalizedViewPoint: autoSearchPoint)
@@ -471,8 +1141,10 @@ class MeasurementViewModel: ObservableObject {
     }
 
     func stopMeasurement() {
+        finishTracerRevealImmediately()
         videoAnalysisTask?.cancel()
         videoAnalysisTask = nil
+        armedRecordingURL = nil
         camera.stopTracking()
         camera.stop()
     }
@@ -481,6 +1153,7 @@ class MeasurementViewModel: ObservableObject {
         guard phase == .shotTracking else { return }
         isContinuousAutoMode = false
         isWaitingToSearchForNextBall = false
+        armedRecordingURL = nil
         self.runBallisticSimulation()
         let savedPoints = self.tracerPointsNormalized
         self.phase = .idle
@@ -494,7 +1167,9 @@ class MeasurementViewModel: ObservableObject {
                 carry: self.metrics.carryYards,
                 speed: self.metrics.ballSpeedMS,
                 launch: self.metrics.launchDeg,
-                apex: self.metrics.apexFeet
+                apex: self.metrics.apexFeet,
+                hangTime: self.simulatedHangTime,
+                includeMetricsOverlay: self.showMetricsOverlay
             )
         }
     }
@@ -503,6 +1178,8 @@ class MeasurementViewModel: ObservableObject {
         videoAnalysisTask?.cancel()
         removeCurrentImportedVideo()
         self.currentVideoURL = url
+        self.isContinuousAutoMode = false
+        self.isWaitingToSearchForNextBall = false
         self.isVideoMode = true
         self.camera.stop()
         let asset = AVURLAsset(url: url)
@@ -543,7 +1220,7 @@ class MeasurementViewModel: ObservableObject {
         }
     }
 
-    static func cgImageOrientation(
+    nonisolated static func cgImageOrientation(
         from transform: CGAffineTransform
     ) -> CGImagePropertyOrientation {
         let lenU = hypot(transform.a, transform.b)
@@ -577,7 +1254,7 @@ class MeasurementViewModel: ObservableObject {
         }
     }
 
-    static func rawBufferPoint(
+    nonisolated static func rawBufferPoint(
         fromVisionPoint visionPoint: CGPoint,
         orientation: CGImagePropertyOrientation
     ) -> CGPoint {
@@ -656,6 +1333,45 @@ class MeasurementViewModel: ObservableObject {
         let diffG = abs(color1.g - color2.g)
         let diffB = abs(color1.b - color2.b)
         return (diffR + diffG + diffB) / (255.0 * 3.0)
+    }
+
+    private func makeBallCoreGrid(
+        from pixelBuffer: CVPixelBuffer,
+        in visionRect: CGRect,
+        orientation: CGImagePropertyOrientation = .up
+    ) -> BallCoreGrid? {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let imageWidth = CVPixelBufferGetWidth(pixelBuffer)
+        let imageHeight = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let clampedRect = visionRect.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard clampedRect.width > 0.005, clampedRect.height > 0.005 else { return nil }
+
+        let n = BallCoreGrid.size
+        var rgb = [UInt8](repeating: 0, count: n * n * 3)
+
+        for y in 0..<n {
+            let visionY = clampedRect.maxY - (CGFloat(y) + 0.5) / CGFloat(n) * clampedRect.height
+            for x in 0..<n {
+                let visionX = clampedRect.minX + (CGFloat(x) + 0.5) / CGFloat(n) * clampedRect.width
+                let rawPt = Self.rawBufferPoint(
+                    fromVisionPoint: CGPoint(x: visionX, y: visionY),
+                    orientation: orientation
+                )
+                let sx = min(imageWidth - 1, max(0, Int(rawPt.x * CGFloat(imageWidth))))
+                let sy = min(imageHeight - 1, max(0, Int(rawPt.y * CGFloat(imageHeight))))
+                let row = baseAddress.advanced(by: sy * bytesPerRow)
+                let offset = sx * 4
+                let dst = (y * n + x) * 3
+                rgb[dst] = row.load(fromByteOffset: offset + 2, as: UInt8.self)     // R
+                rgb[dst + 1] = row.load(fromByteOffset: offset + 1, as: UInt8.self) // G
+                rgb[dst + 2] = row.load(fromByteOffset: offset, as: UInt8.self)     // B
+            }
+        }
+        return BallCoreGrid(rgb: rgb)
     }
 
     private func detectFlightBall(
@@ -827,7 +1543,8 @@ class MeasurementViewModel: ObservableObject {
     private func movingBlob(
         comparedTo reference: LumaFrame,
         current: LumaFrame,
-        in searchRect: CGRect
+        in searchRect: CGRect,
+        originVisionPoint: CGPoint? = nil
     ) -> CGRect? {
         guard reference.width == current.width,
               reference.height == current.height else {
@@ -836,16 +1553,17 @@ class MeasurementViewModel: ObservableObject {
 
         let width = current.width
         let height = current.height
-        let minimumComponentPixels = 4
-        let maximumComponentPixels = 180
-        let differenceThreshold = 35
+        let minimumComponentPixels = 3
+        let maximumComponentPixels = 140
+        // 飛球（白・明色ボールやモーションブラー軌跡）は背景より明るくなるため正の輝度上昇を検出（暗いクラブシャフトや影を除外）
+        let positiveBrightnessThreshold = 24
         var visited = [Bool](repeating: false, count: current.values.count)
-        var bestComponent: (count: Int, minX: Int, maxX: Int, minY: Int, maxY: Int)?
+        var bestComponent: (score: Float, rect: CGRect)?
 
         for index in current.values.indices {
             guard !visited[index],
-                  abs(Int(current.values[index]) - Int(reference.values[index])) >=
-                    differenceThreshold else {
+                  Int(current.values[index]) - Int(reference.values[index]) >=
+                    positiveBrightnessThreshold else {
                 continue
             }
 
@@ -853,6 +1571,7 @@ class MeasurementViewModel: ObservableObject {
             visited[index] = true
             var queueIndex = 0
             var count = 0
+            var peakDelta = 0
             var minX = width
             var maxX = 0
             var minY = height
@@ -863,6 +1582,8 @@ class MeasurementViewModel: ObservableObject {
                 queueIndex += 1
                 let x = currentIndex % width
                 let y = currentIndex / width
+                let delta = Int(current.values[currentIndex]) - Int(reference.values[currentIndex])
+                if delta > peakDelta { peakDelta = delta }
                 count += 1
                 minX = min(minX, x)
                 maxX = max(maxX, x)
@@ -876,51 +1597,57 @@ class MeasurementViewModel: ObservableObject {
                         neighbor.1 >= 0 && neighbor.1 < height {
                     let neighborIndex = neighbor.1 * width + neighbor.0
                     if !visited[neighborIndex],
-                       abs(
-                           Int(current.values[neighborIndex]) -
-                           Int(reference.values[neighborIndex])
-                       ) >= differenceThreshold {
+                       Int(current.values[neighborIndex]) -
+                       Int(reference.values[neighborIndex]) >= positiveBrightnessThreshold {
                         visited[neighborIndex] = true
                         queue.append(neighborIndex)
                     }
                 }
             }
 
+            let compCols = maxX - minX + 1
+            let compRows = maxY - minY + 1
             guard count >= minimumComponentPixels,
-                  count <= maximumComponentPixels else {
+                  count <= maximumComponentPixels,
+                  compCols <= max(6, width / 4),
+                  compRows <= max(10, height / 3) else {
                 continue
             }
 
-            if bestComponent == nil || count > bestComponent!.count {
-                bestComponent = (count, minX, maxX, minY, maxY)
+            let paddingX = searchRect.width * 0.02
+            let paddingY = searchRect.height * 0.02
+            let candidateRect = CGRect(
+                x: searchRect.minX +
+                    CGFloat(minX) / CGFloat(width) * searchRect.width -
+                    paddingX,
+                y: searchRect.maxY -
+                    CGFloat(maxY + 1) / CGFloat(height) * searchRect.height -
+                    paddingY,
+                width:
+                    CGFloat(compCols) / CGFloat(width) * searchRect.width +
+                    paddingX * 2,
+                height:
+                    CGFloat(compRows) / CGFloat(height) * searchRect.height +
+                    paddingY * 2
+            ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+
+            if let origin = originVisionPoint {
+                let dyUp = candidateRect.midY - origin.y
+                let dxAbs = abs(candidateRect.midX - origin.x)
+                // ボール原点の真上〜ターゲット方向の打ち出しコーン外（左側のゴルファー身体・クラブ軌道）を除外
+                guard dyUp >= 0.055,
+                      dxAbs <= max(0.025, dyUp * 0.48) else {
+                    continue
+                }
+            }
+
+            let score = Float(peakDelta) * 1.5 + Float(min(count, 32))
+            if bestComponent == nil || score > bestComponent!.score {
+                bestComponent = (score, candidateRect)
             }
         }
 
-        guard let component = bestComponent else {
-            return nil
-        }
-
-        let paddingX = searchRect.width * 0.03
-        let paddingY = searchRect.height * 0.03
-        let rect = CGRect(
-            x: searchRect.minX +
-                CGFloat(component.minX) / CGFloat(width) * searchRect.width -
-                paddingX,
-            y: searchRect.maxY -
-                CGFloat(component.maxY + 1) / CGFloat(height) *
-                    searchRect.height -
-                paddingY,
-            width:
-                CGFloat(component.maxX - component.minX + 1) /
-                    CGFloat(width) * searchRect.width +
-                paddingX * 2,
-            height:
-                CGFloat(component.maxY - component.minY + 1) /
-                    CGFloat(height) * searchRect.height +
-                paddingY * 2
-        )
-
-        return rect.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+        return bestComponent?.rect
     }
 
     // =====================================================================
@@ -949,6 +1676,7 @@ class MeasurementViewModel: ObservableObject {
         var lastCenter = initialPoint
         var lastCenterPts = CMTime.invalid
         var lastStationaryAtStartPts = CMTime.invalid
+        var lastOriginIntactPts = CMTime.invalid
         var recentSamples: [TimedTrackedPoint] = []
 
         func buildInitialShotSamples(
@@ -958,6 +1686,7 @@ class MeasurementViewModel: ObservableObject {
             terminalPoint: CGPoint,
             terminalPts: CMTime,
             lastStationaryPts: CMTime,
+            lastOriginIntactPts: CMTime,
             estimatedStep: CMTime,
             firstTimestamp: Double?
         ) -> (samples: [TimedTrackedPoint], shotTime: Double) {
@@ -1020,6 +1749,12 @@ class MeasurementViewModel: ObservableObject {
                 let dt = CMTimeGetSeconds(CMTimeSubtract(firstFlightPts, lastStationaryPts))
                 if dt >= 0.001 && dt <= 0.12 {
                     startSamplePts = lastStationaryPts
+                }
+            }
+            if startSamplePts == nil, lastOriginIntactPts.isValid {
+                let dt = CMTimeGetSeconds(CMTimeSubtract(firstFlightPts, lastOriginIntactPts))
+                if dt >= 0.001 && dt <= 0.20 {
+                    startSamplePts = lastOriginIntactPts
                 }
             }
             let resolvedStartPts =
@@ -1114,11 +1849,27 @@ class MeasurementViewModel: ObservableObject {
                 var sequenceHandler = VNSequenceRequestHandler()
                 let maximumBallBoxWidth = visionBBox.width * 2.5
                 let maximumBallBoxHeight = max(visionBBox.height * 2.5, 0.125)
+                let originVisionPt = CGPoint(x: initialPoint.x, y: 1.0 - initialPoint.y)
+                let orientedAspect = orientedSize.width / max(orientedSize.height, 1.0)
+                let coreSpanX: CGFloat = orientedSize.width >= orientedSize.height
+                    ? 0.042
+                    : (0.042 / max(orientedAspect, 0.25))
+                let coreSpanY: CGFloat = orientedSize.width >= orientedSize.height
+                    ? (0.042 * orientedAspect)
+                    : 0.042
+                let ballCoreMonitorRect = CGRect(
+                    x: originVisionPt.x - coreSpanX / 2,
+                    y: originVisionPt.y - coreSpanY / 2,
+                    width: coreSpanX,
+                    height: coreSpanY
+                ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+
+                // 30fpsの高速打球でも複数フレーム捕捉できるよう、クラブ通過域の少し上から上空まで縦長の打ち出し回廊を確保
                 let flightSearchBox = CGRect(
-                    x: visionBBox.midX - 0.07,
-                    y: visionBBox.maxY + 0.01,
-                    width: 0.14,
-                    height: 0.18
+                    x: visionBBox.midX - 0.12,
+                    y: visionBBox.maxY + 0.04,
+                    width: 0.24,
+                    height: 0.56
                 ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
 
                 let reader = try AVAssetReader(asset: asset)
@@ -1129,10 +1880,14 @@ class MeasurementViewModel: ObservableObject {
                 
                 print("\n================== 動画解析開始 (orientation: \(videoOrientation.rawValue)) ==================")
                 var lastVisionTimestamp = CMTime.invalid
-                var impactBurstUntil = CMTime.invalid
-                var canTriggerOriginBurst = true
+                var burstGate = ImpactBurstGate()
+                var ballCoreMonitor = BallCoreMonitor()
+                var baselineVisionConfidence: VNConfidence = 0.78
                 var isFlightSearchActive = false
                 var flightReferenceFrame: LumaFrame?
+                var rollingPreImpactFrames: [LumaFrame] = []
+                var flightRefUpdateCounter = 0
+                var postVanishFlightSamples: [TimedTrackedPoint] = []
                 var flightCandidateBox: CGRect?
                 var pendingFlightCandidate: (
                     box: CGRect,
@@ -1151,17 +1906,24 @@ class MeasurementViewModel: ObservableObject {
                     var shouldProcessFrame = false
                     var originColorDiff: Float = 0.0
                     var trackerColorDiff: Float = 0.0
+                    var hasTrackerColorSample = false
+                    var latestBallCoreEval: BallCoreEvaluation? = nil
+                    var confirmedFlightPair: (
+                        first: TimedTrackedPoint,
+                        second: TimedTrackedPoint,
+                        source: String
+                    )? = nil
                     
                     autoreleasepool {
                         if let sampleBuffer = trackOutput.copyNextSampleBuffer() {
                             isBufferValid = true
                             currentPts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                            let isCoreVanishBurst =
+                                ballCoreMonitor.consecutiveMissingFrames > 0 &&
+                                ballCoreMonitor.consecutiveMissingFrames <= 12
                             if let presentationTime = currentPts,
-                               (impactBurstUntil.isValid &&
-                                CMTimeCompare(
-                                    presentationTime,
-                                    impactBurstUntil
-                                ) <= 0) ||
+                               isCoreVanishBurst ||
+                               burstGate.isBurstActive(at: presentationTime) ||
                                 lastVisionTimestamp == .invalid ||
                                 CMTimeCompare(
                                     CMTimeSubtract(
@@ -1176,12 +1938,52 @@ class MeasurementViewModel: ObservableObject {
                             if shouldProcessFrame,
                                let presentationTime = currentPts,
                                let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
-                                if flightReferenceFrame == nil {
-                                    flightReferenceFrame = self.makeLumaFrame(
-                                        from: pixelBuffer,
-                                        in: flightSearchBox,
-                                        orientation: videoOrientation
+                                if let coreGrid = self.makeBallCoreGrid(
+                                    from: pixelBuffer,
+                                    in: ballCoreMonitorRect,
+                                    orientation: videoOrientation
+                                ) {
+                                    let eval = ballCoreMonitor.evaluate(
+                                        grid: coreGrid,
+                                        at: presentationTime
                                     )
+                                    latestBallCoreEval = eval
+
+                                    if eval.didJustVanish {
+                                        isFlightSearchActive = true
+                                        flightCandidateBox = nil
+                                        pendingFlightCandidate = nil
+                                        postVanishFlightSamples.removeAll()
+                                        print(
+                                            "💥 BALL CORE VANISHED " +
+                                            "time:\(CMTimeGetSeconds(presentationTime) - (firstTimestamp ?? CMTimeGetSeconds(presentationTime))) " +
+                                            "coreDiff:\(eval.minCoreDiff) " +
+                                            "ringDiff:\(eval.trimmedRingDiff) " +
+                                            "threshold:\(eval.coreGoneThreshold)"
+                                        )
+                                    } else if !eval.isCoreMissingNow {
+                                        postVanishFlightSamples.removeAll()
+                                    }
+                                }
+
+                                // ボールが静止している間、常に直近（2〜3サンプル前）の背景を上空探索リファレンスとして更新
+                                if !(latestBallCoreEval?.isCoreMissingNow ?? false) {
+                                    flightRefUpdateCounter += 1
+                                    if flightReferenceFrame == nil || flightRefUpdateCounter.isMultiple(of: 3) {
+                                        if let freshLuma = self.makeLumaFrame(
+                                            from: pixelBuffer,
+                                            in: flightSearchBox,
+                                            orientation: videoOrientation,
+                                            width: 112,
+                                            height: 192
+                                        ) {
+                                            rollingPreImpactFrames.append(freshLuma)
+                                            if rollingPreImpactFrames.count > 3 {
+                                                rollingPreImpactFrames.removeFirst()
+                                            }
+                                            flightReferenceFrame = rollingPreImpactFrames.first
+                                        }
+                                    }
                                 }
 
                                 if let obs = currentObservation {
@@ -1222,57 +2024,52 @@ class MeasurementViewModel: ObservableObject {
                                         orientation: videoOrientation
                                     ) {
                                         originColorDiff = self.calculateColorDifference(color1: currOriginColor, color2: refColor)
+                                        if originColorDiff < 0.010 && !(latestBallCoreEval?.isCoreMissingNow ?? false) {
+                                            lastOriginIntactPts = presentationTime
+                                        }
                                     }
                                 }
                                 if let result = observationResult {
+                                    if !(latestBallCoreEval?.isCoreMissingNow ?? false),
+                                       result.confidence >= 0.45 {
+                                        baselineVisionConfidence =
+                                            baselineVisionConfidence * 0.88 + result.confidence * 0.12
+                                    }
                                     if let currTrackerColor = self.getAverageColor(
                                         from: pixelBuffer,
                                         in: result.boundingBox,
                                         orientation: videoOrientation
                                     ) {
-                                        if let prevColor = previousTrackerColor { trackerColorDiff = self.calculateColorDifference(color1: currTrackerColor, color2: prevColor) }
+                                        if let prevColor = previousTrackerColor {
+                                            trackerColorDiff = self.calculateColorDifference(color1: currTrackerColor, color2: prevColor)
+                                            hasTrackerColorSample = true
+                                        }
                                         previousTrackerColor = currTrackerColor
                                     }
                                 }
 
-                                if originColorDiff < 0.007 {
-                                    canTriggerOriginBurst = true
-                                }
-
-                                let isImpactBurstActiveBeforeTrigger =
-                                    impactBurstUntil.isValid &&
-                                    CMTimeCompare(
-                                        presentationTime,
-                                        impactBurstUntil
-                                    ) <= 0
-
-                                let shouldTriggerOriginBurst =
-                                    canTriggerOriginBurst &&
-                                    originColorDiff >= 0.010
-                                let shouldTriggerTrackerBurst =
-                                    trackerColorDiff >= 0.08
-
-                                if (shouldTriggerOriginBurst ||
-                                    shouldTriggerTrackerBurst) &&
-                                    !isImpactBurstActiveBeforeTrigger {
-                                    if shouldTriggerOriginBurst {
-                                        canTriggerOriginBurst = false
-                                    }
-                                    impactBurstUntil = CMTimeAdd(
-                                        presentationTime,
-                                        impactBurstDuration
-                                    )
+                                let effectiveOriginDiffForBurst = max(
+                                    originColorDiff,
+                                    (latestBallCoreEval?.isCoreMissingNow ?? false) ? 0.025 : 0.0
+                                )
+                                if burstGate.evaluate(
+                                    at: presentationTime,
+                                    duration: impactBurstDuration,
+                                    originColorDiff: effectiveOriginDiffForBurst,
+                                    trackerColorDiff: trackerColorDiff,
+                                    hasTrackerColorSample: hasTrackerColorSample
+                                ) {
                                     isFlightSearchActive = true
                                     flightCandidateBox = nil
                                     pendingFlightCandidate = nil
                                 }
 
+                                let isCoreSearchWindowActive =
+                                    (latestBallCoreEval?.isCoreMissingNow ?? false) &&
+                                    ballCoreMonitor.consecutiveMissingFrames <= 10
                                 let isImpactBurstActive =
-                                    impactBurstUntil.isValid &&
-                                    CMTimeCompare(
-                                        presentationTime,
-                                        impactBurstUntil
-                                    ) <= 0
+                                    burstGate.isBurstActive(at: presentationTime) ||
+                                    isCoreSearchWindowActive
 
                                 var proposedFlightCandidate: (
                                     box: CGRect,
@@ -1281,7 +2078,7 @@ class MeasurementViewModel: ObservableObject {
                                 )?
 
                                 if isImpactBurstActive,
-                                   isFlightSearchActive,
+                                   (isFlightSearchActive || isCoreSearchWindowActive),
                                    flightCandidateBox == nil {
                                     let coreMLDetection = self.detectFlightBall(
                                         in: pixelBuffer,
@@ -1317,12 +2114,15 @@ class MeasurementViewModel: ObservableObject {
                                               let current = self.makeLumaFrame(
                                                 from: pixelBuffer,
                                                 in: flightSearchBox,
-                                                orientation: videoOrientation
+                                                orientation: videoOrientation,
+                                                width: 112,
+                                                height: 192
                                               ),
                                               let motionCandidate = self.movingBlob(
                                                 comparedTo: reference,
                                                 current: current,
-                                                in: flightSearchBox
+                                                in: flightSearchBox,
+                                                originVisionPoint: originVisionPt
                                               ) {
                                         proposedFlightCandidate = (
                                             motionCandidate,
@@ -1333,6 +2133,31 @@ class MeasurementViewModel: ObservableObject {
                                 }
 
                                 if let candidate = proposedFlightCandidate {
+                                    if latestBallCoreEval?.isCoreMissingNow ?? false {
+                                        let candScreenPt = CGPoint(
+                                            x: candidate.box.midX,
+                                            y: 1.0 - candidate.box.midY
+                                        )
+                                        if let lastFlight = postVanishFlightSamples.last {
+                                            if lastFlight.point.y - candScreenPt.y >= 0.012 &&
+                                               abs(candScreenPt.x - lastFlight.point.x) <= 0.06 {
+                                                postVanishFlightSamples.append(
+                                                    TimedTrackedPoint(
+                                                        point: candScreenPt,
+                                                        presentationTime: presentationTime
+                                                    )
+                                                )
+                                            }
+                                        } else if (initialPoint.y - candScreenPt.y) >= 0.06 {
+                                            postVanishFlightSamples.append(
+                                                TimedTrackedPoint(
+                                                    point: candScreenPt,
+                                                    presentationTime: presentationTime
+                                                )
+                                            )
+                                        }
+                                    }
+
                                     let hasValidatedUpwardMotion: Bool
                                     if let pending = pendingFlightCandidate {
                                         let verticalProgress =
@@ -1347,15 +2172,15 @@ class MeasurementViewModel: ObservableObject {
                                             )
                                         )
                                         hasValidatedUpwardMotion =
-                                            verticalProgress >= 0.006 &&
-                                            verticalProgress <= 0.09 &&
-                                            horizontalMovement <= 0.05 &&
-                                            elapsedTime <= 0.10
+                                            verticalProgress >= 0.008 &&
+                                            verticalProgress <= 0.30 &&
+                                            horizontalMovement <= max(0.04, verticalProgress * 0.52) &&
+                                            elapsedTime <= 0.15
                                     } else {
                                         hasValidatedUpwardMotion = false
                                     }
 
-                                    if hasValidatedUpwardMotion {
+                                    if hasValidatedUpwardMotion, let pending = pendingFlightCandidate {
                                         flightCandidateBox = candidate.box
                                         currentObservation =
                                             VNDetectedObjectObservation(
@@ -1364,8 +2189,28 @@ class MeasurementViewModel: ObservableObject {
                                         sequenceHandler =
                                             VNSequenceRequestHandler()
                                         previousTrackerColor = nil
+                                        burstGate.resetTrackerStability()
                                         observationResult = nil
                                         pendingFlightCandidate = nil
+
+                                        if latestBallCoreEval?.isCoreMissingNow ?? false {
+                                            let filterRate: CGFloat = 0.35
+                                            let rawP1 = CGPoint(x: pending.box.midX, y: 1.0 - pending.box.midY)
+                                            let rawP2 = CGPoint(x: candidate.box.midX, y: 1.0 - candidate.box.midY)
+                                            let p1 = CGPoint(
+                                                x: initialPoint.x + (rawP1.x - initialPoint.x) * filterRate,
+                                                y: rawP1.y
+                                            )
+                                            let p2 = CGPoint(
+                                                x: initialPoint.x + (rawP2.x - initialPoint.x) * filterRate,
+                                                y: rawP2.y
+                                            )
+                                            confirmedFlightPair = (
+                                                first: TimedTrackedPoint(point: p1, presentationTime: pending.timestamp),
+                                                second: TimedTrackedPoint(point: p2, presentationTime: presentationTime),
+                                                source: candidate.source
+                                            )
+                                        }
 
                                         #if DEBUG
                                         print(
@@ -1402,12 +2247,6 @@ class MeasurementViewModel: ObservableObject {
                                     result.boundingBox.height >
                                         maximumBallBoxHeight) {
                                     observationResult = nil
-                                    let isImpactBurstActive =
-                                        impactBurstUntil.isValid &&
-                                        CMTimeCompare(
-                                            presentationTime,
-                                            impactBurstUntil
-                                        ) <= 0
                                     currentObservation =
                                         VNDetectedObjectObservation(
                                             boundingBox: isImpactBurstActive
@@ -1417,6 +2256,7 @@ class MeasurementViewModel: ObservableObject {
                                     sequenceHandler =
                                         VNSequenceRequestHandler()
                                     previousTrackerColor = nil
+                                    burstGate.resetTrackerStability()
                                     isFlightSearchActive =
                                         isImpactBurstActive
                                     flightCandidateBox = nil
@@ -1431,10 +2271,14 @@ class MeasurementViewModel: ObservableObject {
                                         frozenAwayStartedAt = nil
                                         launchCandidateStartedAt = nil
                                     }
-                                } else if observationResult != nil {
-                                    isFlightSearchActive = false
-                                    flightCandidateBox = nil
-                                    pendingFlightCandidate = nil
+                                } else if let result = observationResult {
+                                    // 30fpsで打球後にVisionが空のティーやマット跡に張り付いた場合は上空探索を止めない
+                                    let visionMovedClearlyUp = (result.boundingBox.midY - visionBBox.midY) > 0.04
+                                    if !isCoreSearchWindowActive || visionMovedClearlyUp {
+                                        isFlightSearchActive = false
+                                        flightCandidateBox = nil
+                                        pendingFlightCandidate = nil
+                                    }
                                 }
                             }
                         }
@@ -1500,6 +2344,8 @@ class MeasurementViewModel: ObservableObject {
                                 bboxWidth: \(result.boundingBox.width)
                                 bboxHeight: \(result.boundingBox.height)
                                 originColorDiff: \(originColorDiff)
+                                coreDiff: \(latestBallCoreEval?.minCoreDiff ?? 0)
+                                ringDiff: \(latestBallCoreEval?.trimmedRingDiff ?? 0)
                                 trackerColorDiff: \(trackerColorDiff)
                                 """
                             )
@@ -1511,8 +2357,136 @@ class MeasurementViewModel: ObservableObject {
                                 time: \(relativeTime)
                                 hasCurrentObservation: \(currentObservation != nil)
                                 originColorDiff: \(originColorDiff)
+                                coreDiff: \(latestBallCoreEval?.minCoreDiff ?? 0)
+                                ringDiff: \(latestBallCoreEval?.trimmedRingDiff ?? 0)
                                 """
                             )
+                        }
+                    }
+
+                    if phaseNow == .armed, let flightPair = confirmedFlightPair {
+                        let impactPts = ballCoreMonitor.lastIntactPts.isValid
+                            ? ballCoreMonitor.lastIntactPts
+                            : CMTimeSubtract(flightPair.first.presentationTime, estimatedFrameStep)
+                        let baseSecs = firstTimestamp ?? CMTimeGetSeconds(pts)
+                        let resolvedShotTime = max(0.0, CMTimeGetSeconds(impactPts) - baseSecs)
+
+                        print(
+                            """
+                            🚨 SHOT ROUTE: imported-flight-confirmed (\(flightPair.source))
+                            time: \(relativeTime)
+                            shotTime: \(resolvedShotTime)
+                            p1: (\(flightPair.first.point.x), \(flightPair.first.point.y))
+                            p2: (\(flightPair.second.point.x), \(flightPair.second.point.y))
+                            coreDiff: \(latestBallCoreEval?.minCoreDiff ?? 0)
+                            """
+                        )
+
+                        await MainActor.run {
+                            let startPt = self.lockedBallCenter ?? initialPoint
+                            let initialSamples = [
+                                TimedTrackedPoint(point: startPt, presentationTime: impactPts),
+                                flightPair.first,
+                                flightPair.second
+                            ]
+                            self.phase = .shotTracking
+                            self.hintText = "ショット検知！弾道をシミュレーション中..."
+                            self.tracerPointsNormalized = initialSamples.map(\.point)
+                            self.liveTrackedSamples = initialSamples
+                            self.videoShotTime = resolvedShotTime
+                        }
+
+                        trackingFrameCount = 2
+                        postImpactValidPointCount = 2
+                        invalidTrackingFrames = 0
+                        shouldFinishPostImpactTracking = false
+                        lastCenter = flightPair.second.point
+                        lastCenterPts = flightPair.second.presentationTime
+                        continue
+                    }
+
+                    if phaseNow == .armed,
+                       let coreEval = latestBallCoreEval,
+                       coreEval.isConfirmedDisappearance {
+                        let visionCorroboratesDisappearance: Bool
+                        if let result = observationResult {
+                            let vCenter = CGPoint(
+                                x: result.boundingBox.midX,
+                                y: 1.0 - result.boundingBox.midY
+                            )
+                            let vMove = hypot(vCenter.x - lastCenter.x, vCenter.y - lastCenter.y)
+                            let vDist = hypot(vCenter.x - initialPoint.x, vCenter.y - initialPoint.y)
+                            let confDropped = result.confidence < max(0.68, baselineVisionConfidence * 0.86)
+                            let frozenNearTee = vDist <= 0.045 && vMove < 0.0025
+                            visionCorroboratesDisappearance = confDropped || frozenNearTee
+                        } else {
+                            visionCorroboratesDisappearance = true
+                        }
+
+                        if visionCorroboratesDisappearance {
+                            let impactPts = ballCoreMonitor.lastIntactPts.isValid
+                                ? ballCoreMonitor.lastIntactPts
+                                : CMTimeSubtract(pts, CMTimeMultiply(estimatedFrameStep, multiplier: 6))
+                            let baseSecs = firstTimestamp ?? CMTimeGetSeconds(pts)
+                            let resolvedShotTime = max(0.0, CMTimeGetSeconds(impactPts) - baseSecs)
+                            let capturedFlight = postVanishFlightSamples
+
+                            print(
+                                """
+                                🚨 SHOT ROUTE: imported-ball-disappear
+                                time: \(relativeTime)
+                                shotTime: \(resolvedShotTime)
+                                coreDiff: \(coreEval.minCoreDiff)
+                                ringDiff: \(coreEval.trimmedRingDiff)
+                                capturedFlightPoints: \(capturedFlight.count)
+                                visionConfidence: \(observationResult?.confidence ?? -1)
+                                baselineConfidence: \(baselineVisionConfidence)
+                                """
+                            )
+
+                            await MainActor.run {
+                                let startPt = self.lockedBallCenter ?? initialPoint
+                                let filterRate: CGFloat = 0.35
+                                let usableRising: [TimedTrackedPoint] = capturedFlight.compactMap { sample in
+                                    let dyUp = startPt.y - sample.point.y
+                                    let dx = sample.point.x - startPt.x
+                                    guard dyUp >= 0.05,
+                                          abs(dx) <= max(0.03, dyUp * 0.48) else {
+                                        return nil
+                                    }
+                                    return TimedTrackedPoint(
+                                        point: CGPoint(x: startPt.x + dx * filterRate, y: sample.point.y),
+                                        presentationTime: sample.presentationTime
+                                    )
+                                }
+
+                                let resolvedSamples: [TimedTrackedPoint]
+                                if !usableRising.isEmpty {
+                                    resolvedSamples =
+                                        [TimedTrackedPoint(point: startPt, presentationTime: impactPts)] +
+                                        Array(usableRising.prefix(3))
+                                } else {
+                                    let syntheticPt = CGPoint(
+                                        x: startPt.x,
+                                        y: max(0.05, startPt.y - 0.055)
+                                    )
+                                    let nextPts = CMTimeAdd(impactPts, estimatedFrameStep)
+                                    resolvedSamples = [
+                                        TimedTrackedPoint(point: startPt, presentationTime: impactPts),
+                                        TimedTrackedPoint(point: syntheticPt, presentationTime: nextPts)
+                                    ]
+                                }
+
+                                self.phase = .shotTracking
+                                self.hintText = "ショット検知！弾道をシミュレーション中..."
+                                self.tracerPointsNormalized = resolvedSamples.map(\.point)
+                                self.liveTrackedSamples = resolvedSamples
+                                self.videoShotTime = resolvedShotTime
+                            }
+
+                            shouldFinishPostImpactTracking = true
+                            currentObservation = nil
+                            break
                         }
                     }
                     
@@ -1773,7 +2747,7 @@ class MeasurementViewModel: ObservableObject {
                                         
                                         self.phase = .shotTracking
                                         self.hintText = "ショット検知！弾道をシミュレーション中..."
-                                        let filterRate: CGFloat = self.selectedClub == "Toy/Indoor" ? 0.2 : 0.3
+                                        let filterRate: CGFloat = 0.3
                                         let initialShot = buildInitialShotSamples(
                                             startPt: startPt,
                                             filterRate: filterRate,
@@ -1781,6 +2755,7 @@ class MeasurementViewModel: ObservableObject {
                                             terminalPoint: lastCenter,
                                             terminalPts: lastCenterPts,
                                             lastStationaryPts: lastStationaryAtStartPts,
+                                            lastOriginIntactPts: lastOriginIntactPts,
                                             estimatedStep: estimatedFrameStep,
                                             firstTimestamp: firstTimestamp
                                         )
@@ -1884,7 +2859,7 @@ class MeasurementViewModel: ObservableObject {
                                             self.phase = .shotTracking
                                             
                                             self.hintText = "ショット検知！弾道をシミュレーション中..."
-                                            let filterRate: CGFloat = self.selectedClub == "Toy/Indoor" ? 0.2 : 0.3
+                                            let filterRate: CGFloat = 0.3
                                             let initialShot = buildInitialShotSamples(
                                                 startPt: startPt,
                                                 filterRate: filterRate,
@@ -1892,6 +2867,7 @@ class MeasurementViewModel: ObservableObject {
                                                 terminalPoint: center,
                                                 terminalPts: pts,
                                                 lastStationaryPts: lastStationaryAtStartPts,
+                                                lastOriginIntactPts: lastOriginIntactPts,
                                                 estimatedStep: estimatedFrameStep,
                                                 firstTimestamp: firstTimestamp
                                             )
@@ -1924,8 +2900,7 @@ class MeasurementViewModel: ObservableObject {
                                 
                                 if let startPt = self.lockedBallCenter {
                                     let dxFromStart = center.x - startPt.x
-                                    let filterRate: CGFloat =
-                                    self.selectedClub == "Toy/Indoor" ? 0.2 : 0.3
+                                    let filterRate: CGFloat = 0.3
                                     
                                     filteredCenter = CGPoint(
                                         x: startPt.x + dxFromStart * filterRate,
@@ -2098,6 +3073,7 @@ class MeasurementViewModel: ObservableObject {
                                 VNSequenceRequestHandler()
 
                             previousTrackerColor = nil
+                            burstGate.resetTrackerStability()
                             recentOriginColorDiffs.removeAll()
 
                             consecutiveOriginChangedFrames = 0
@@ -2156,11 +3132,7 @@ class MeasurementViewModel: ObservableObject {
                                 
                             } else if self.phase == .armed {
                                 let isImpactBurstActive =
-                                    impactBurstUntil.isValid &&
-                                    CMTimeCompare(
-                                        pts,
-                                        impactBurstUntil
-                                    ) <= 0
+                                    burstGate.isBurstActive(at: pts)
 
                                 if isImpactBurstActive {
                                     let expandedBox = result.boundingBox
@@ -2284,10 +3256,7 @@ class MeasurementViewModel: ObservableObject {
                                     self.hintText =
                                     "ショット検知！弾道をシミュレーション中..."
                                     
-                                    let filterRate: CGFloat =
-                                        self.selectedClub == "Toy/Indoor"
-                                        ? 0.2
-                                        : 0.3
+                                    let filterRate: CGFloat = 0.3
                                     let initialShot = buildInitialShotSamples(
                                         startPt: startPt,
                                         filterRate: filterRate,
@@ -2295,6 +3264,7 @@ class MeasurementViewModel: ObservableObject {
                                         terminalPoint: lastCenter,
                                         terminalPts: lastCenterPts,
                                         lastStationaryPts: lastStationaryAtStartPts,
+                                        lastOriginIntactPts: lastOriginIntactPts,
                                         estimatedStep: estimatedFrameStep,
                                         firstTimestamp: firstTimestamp
                                     )
@@ -2321,11 +3291,7 @@ class MeasurementViewModel: ObservableObject {
                             
                             if phaseNow2 == .armed {
                                 let isImpactBurstActive =
-                                    impactBurstUntil.isValid &&
-                                    CMTimeCompare(
-                                        pts,
-                                        impactBurstUntil
-                                    ) <= 0
+                                    burstGate.isBurstActive(at: pts)
 
                                 if isFlightSearchActive &&
                                     isImpactBurstActive {
@@ -2349,6 +3315,7 @@ class MeasurementViewModel: ObservableObject {
                                         VNSequenceRequestHandler()
 
                                     previousTrackerColor = nil
+                                    burstGate.resetTrackerStability()
                                     recentOriginColorDiffs.removeAll()
 
                                     consecutiveOriginChangedFrames = 0
@@ -2435,6 +3402,25 @@ class MeasurementViewModel: ObservableObject {
                 if let box = self?.debugBoundingBoxNormalized { self?.lockedBallCenter = CGPoint(x: box.midX, y: box.midY) }
             }
         }
+        camera.onRecordingPreparing = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, !self.isVideoMode else { return }
+                self.isRecording = false
+                if self.phase == .armed {
+                    self.hintText = "録画を準備中...少々お待ちください"
+                }
+            }
+        }
+        camera.onRecordingReady = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, !self.isVideoMode else { return }
+                if self.phase == .armed {
+                    self.hintText = self.isContinuousAutoMode
+                        ? "位置を補正＆録画開始！いつでも打てます"
+                        : "準備完了（手動ロック）：いつでも打てます"
+                }
+            }
+        }
         camera.onRecordingStateChanged = { [weak self] isRec in
             DispatchQueue.main.async {
                 guard let self else {
@@ -2447,7 +3433,21 @@ class MeasurementViewModel: ObservableObject {
                 }
             }
         }
+        camera.onArmedRecordingAssigned = { [weak self] recordingURL in
+            DispatchQueue.main.async {
+                guard let self, !self.isVideoMode else { return }
+                self.armedRecordingURL = recordingURL
+            }
+        }
         camera.onVideoSaved = { [weak self] in DispatchQueue.main.async { self?.hintText = "動画をカメラロールに保存しました！" } }
+        camera.onVideoSaveFailed = { [weak self] message, failedRecordingURL in
+            DispatchQueue.main.async {
+                self?.handleCameraVideoSaveFailure(
+                    message: message,
+                    failedRecordingURL: failedRecordingURL
+                )
+            }
+        }
         camera.onCameraUnavailable = { [weak self] message in
             self?.hintText = message
             self?.phase = .idle
@@ -2477,10 +3477,7 @@ class MeasurementViewModel: ObservableObject {
                 if let startPt = self.lockedBallCenter {
                     let dx = point.x - startPt.x
 
-                    let filterRate: CGFloat =
-                        self.selectedClub == "Toy/Indoor"
-                        ? 0.2
-                        : 0.3
+                    let filterRate: CGFloat = 0.3
 
                     filteredPoint = CGPoint(
                         x: startPt.x + dx * filterRate,
@@ -2534,6 +3531,7 @@ class MeasurementViewModel: ObservableObject {
                     "🚨 SHOT ROUTE: CameraManager.onShotBegan"
                 )
 
+                self.finishTracerRevealImmediately()
                 self.phase = .shotTracking
                 self.hintText =
                     "ショット検知！弾道をシミュレーション中..."
@@ -2553,6 +3551,7 @@ class MeasurementViewModel: ObservableObject {
                     return
                 }
 
+                self.armedRecordingURL = nil
                 self.runBallisticSimulation()
                 let savedPoints = self.tracerPointsNormalized
                 let shouldContinue = self.isContinuousAutoMode
@@ -2569,7 +3568,9 @@ class MeasurementViewModel: ObservableObject {
                     carry: self.metrics.carryYards,
                     speed: self.metrics.ballSpeedMS,
                     launch: self.metrics.launchDeg,
-                    apex: self.metrics.apexFeet
+                    apex: self.metrics.apexFeet,
+                    hangTime: self.simulatedHangTime,
+                    includeMetricsOverlay: self.showMetricsOverlay
                 )
             }
         }
@@ -2591,6 +3592,7 @@ class MeasurementViewModel: ObservableObject {
 
                 // ここから下はライブカメラ専用
                 if self.phase == .shotTracking {
+                    self.armedRecordingURL = nil
                     self.runBallisticSimulation()
                     let savedPoints = self.tracerPointsNormalized
                     let shouldContinue = self.isContinuousAutoMode
@@ -2607,7 +3609,9 @@ class MeasurementViewModel: ObservableObject {
                         carry: self.metrics.carryYards,
                         speed: self.metrics.ballSpeedMS,
                         launch: self.metrics.launchDeg,
-                        apex: self.metrics.apexFeet
+                        apex: self.metrics.apexFeet,
+                        hangTime: self.simulatedHangTime,
+                        includeMetricsOverlay: self.showMetricsOverlay
                     )
 
                 } else if self.phase == .searching {
@@ -2624,351 +3628,178 @@ class MeasurementViewModel: ObservableObject {
         }
     }
 
-            private func runBallisticSimulation() {
-                guard let startPt =
-                        lockedBallCenter ??
-                        tracerPointsNormalized.first else {
-                    return
-                }
+    private func runBallisticSimulation() {
+        guard let startPt =
+                lockedBallCenter ??
+                tracerPointsNormalized.first else {
+            return
+        }
 
-                let rawPoints = tracerPointsNormalized
-                let rawSamples = liveTrackedSamples
-                let hasPresentationTimes =
-                    rawSamples.count == rawPoints.count &&
-                    rawSamples.count >= 2
+        let rawPoints = tracerPointsNormalized
+        let rawSamples = liveTrackedSamples
+        let hasPresentationTimes =
+            rawSamples.count == rawPoints.count &&
+            rawSamples.count >= 2
 
-                // startPt以外に最低1点あれば予測できるようにする
-                guard rawPoints.count >= 2 else {
-                    tracerPointsNormalized = [
-                        startPt,
-                        CGPoint(
-                            x: startPt.x,
-                            y: startPt.y - 0.02
-                        )
-                    ]
-
-                    metrics.ballSpeedMS = 0
-                    metrics.launchDeg = 0
-                    metrics.carryYards = 0
-                    metrics.apexFeet = 0
-                    return
-                }
-
-                // 有効な実測点だけを抽出する
-                var measuredPoints: [CGPoint] = []
-                var measuredPresentationTimes: [CMTime] = []
-
-                for (index, point) in rawPoints.enumerated() {
-                    let clampedPoint = CGPoint(
-                        x: min(max(point.x, 0.0), 1.0),
-                        y: min(max(point.y, 0.0), 1.0)
-                    )
-
-                    if let last = measuredPoints.last {
-                        let distance = hypot(
-                            clampedPoint.x - last.x,
-                            clampedPoint.y - last.y
-                        )
-
-                        if distance >= 0.0015 &&
-                            distance <= 0.12 {
-
-                            measuredPoints.append(clampedPoint)
-                            if hasPresentationTimes {
-                                measuredPresentationTimes.append(
-                                    rawSamples[index].presentationTime
-                                )
-                            }
-                        }
-                    } else {
-                        measuredPoints.append(clampedPoint)
-                        if hasPresentationTimes {
-                            measuredPresentationTimes.append(
-                                rawSamples[index].presentationTime
-                            )
-                        }
-                    }
-                }
-
-                guard measuredPoints.count >= 2 else {
-                    return
-                }
-
-                // 実測点の先頭と末尾から平均速度ベクトルを求める。
-                // ライブカメラ・インポート動画ともにCMSampleBufferのPTSを使い、PTSが無い場合のみ実フレームレートへフォールバックする。
-                let firstMeasuredPoint = measuredPoints.first!
-                let lastMeasuredPoint = measuredPoints.last!
-
-                let fallbackFPS = CGFloat(
-                    max(isVideoMode ? activeVideoNominalFPS : 60.0, 1.0)
+        // startPt以外に最低1点あれば予測できるようにする
+        guard rawPoints.count >= 2 else {
+            tracerPointsNormalized = [
+                startPt,
+                CGPoint(
+                    x: startPt.x,
+                    y: startPt.y - 0.02
                 )
-                let fallbackMeasuredTime =
-                    CGFloat(max(1, measuredPoints.count - 1)) / fallbackFPS
+            ]
 
-                let measuredTime: CGFloat
-                if let firstTime = measuredPresentationTimes.first,
-                   let lastTime = measuredPresentationTimes.last {
-                    let duration = CMTimeGetSeconds(
-                        CMTimeSubtract(lastTime, firstTime)
-                    )
-                    measuredTime =
-                        duration > 0
-                        ? CGFloat(duration)
-                        : fallbackMeasuredTime
-                } else {
-                    measuredTime = fallbackMeasuredTime
-                }
+            metrics = ShotMetrics()
+            return
+        }
 
-                var velocityX =
-                    (lastMeasuredPoint.x - firstMeasuredPoint.x) /
-                    measuredTime
+        // 有効な実測点だけを抽出する
+        var measuredPoints: [CGPoint] = []
+        var measuredPresentationTimes: [CMTime] = []
 
-                var velocityY =
-                    (firstMeasuredPoint.y - lastMeasuredPoint.y) /
-                    measuredTime
+        for (index, point) in rawPoints.enumerated() {
+            let clampedPoint = CGPoint(
+                x: min(max(point.x, 0.0), 1.0),
+                y: min(max(point.y, 0.0), 1.0)
+            )
 
-                // 異常なVisionジャンプを抑制する
-                velocityX = max(
-                    -1.2,
-                    min(1.2, velocityX)
+            if let last = measuredPoints.last {
+                let distance = hypot(
+                    clampedPoint.x - last.x,
+                    clampedPoint.y - last.y
                 )
 
-                velocityY = max(
-                    0.10,
-                    min(2.2, velocityY)
-                )
+                if distance >= 0.0015 &&
+                    distance <= 0.12 {
 
-                let screenSpeed = hypot(
-                    Double(velocityX),
-                    Double(velocityY)
-                )
-
-                let launchAngleRadians = atan2(
-                    Double(velocityY),
-                    max(abs(Double(velocityX)), 0.01)
-                )
-
-                let launchAngleDegrees =
-                    launchAngleRadians * 180.0 / .pi
-
-                metrics.ballSpeedMS = max(
-                    20.0,
-                    min(80.0, 20.0 + screenSpeed * 25.0)
-                )
-
-                metrics.launchDeg = max(
-                    8.0,
-                    min(35.0, launchAngleDegrees)
-                )
-
-                // 表示用の予測トレーサー
-                var predictedPoints = measuredPoints
-
-                // 選択中のクラブに対応する弾道設定
-                let profile = trajectoryProfile(
-                    for: selectedClub
-                )
-
-                let predictionStep: CGFloat = 1.0 / 60.0
-
-                let laserDuration =
-                    profile.laserDuration
-
-                let climbDuration =
-                    profile.climbDuration
-
-                var maximumRise: CGFloat = 0
-                var predictionTime: CGFloat = 0
-
-                // --------------------------------------------------
-                // レーザー区間の終了位置
-                // --------------------------------------------------
-
-                let laserEndX =
-                    lastMeasuredPoint.x +
-                    velocityX *
-                    laserDuration *
-                    profile.horizontalScale
-
-                let laserEndY =
-                    lastMeasuredPoint.y -
-                    velocityY *
-                    laserDuration *
-                    profile.laserVerticalScale
-
-                // --------------------------------------------------
-                // クラブ別の頂点位置
-                // --------------------------------------------------
-
-                let additionalRise = min(
-                    profile.maximumAdditionalRise,
-                    max(
-                        profile.minimumAdditionalRise,
-                        velocityY *
-                        profile.additionalRiseScale
-                    )
-                )
-
-                let apexY =
-                    laserEndY -
-                    additionalRise
-
-                let apexX =
-                    laserEndX +
-                    velocityX *
-                    climbDuration *
-                    profile.horizontalScale *
-                    profile.climbHorizontalRate
-
-                // --------------------------------------------------
-                // 3段階の予測軌道
-                // --------------------------------------------------
-
-                for _ in 1...240 {
-                    predictionTime += predictionStep
-
-                    let predictedPoint: CGPoint
-
-                    if predictionTime <= laserDuration {
-                        // ==========================================
-                        // 1. インパクト直後のレーザー区間
-                        // ==========================================
-
-                        let progress =
-                            predictionTime / laserDuration
-
-                        predictedPoint = CGPoint(
-                            x: lastMeasuredPoint.x +
-                                (laserEndX - lastMeasuredPoint.x) *
-                                progress,
-
-                            y: lastMeasuredPoint.y +
-                                (laserEndY - lastMeasuredPoint.y) *
-                                progress
-                        )
-
-                    } else if predictionTime <=
-                                laserDuration + climbDuration {
-
-                        // ==========================================
-                        // 2. レーザー終了点から頂点への移行
-                        // ==========================================
-
-                        let climbTime =
-                            predictionTime -
-                            laserDuration
-
-                        let progress = min(
-                            1.0,
-                            climbTime / climbDuration
-                        )
-
-                        // 頂点に近づくほど上昇速度を弱める
-                        let easedProgress =
-                            1.0 -
-                            pow(
-                                1.0 - progress,
-                                2.4
-                            )
-
-                        predictedPoint = CGPoint(
-                            x: laserEndX +
-                                (apexX - laserEndX) *
-                                progress,
-
-                            y: laserEndY +
-                                (apexY - laserEndY) *
-                                easedProgress
-                        )
-
-                    } else {
-                        // ==========================================
-                        // 3. 頂点からの落下区間
-                        // ==========================================
-
-                        let fallTime =
-                            predictionTime -
-                            laserDuration -
-                            climbDuration
-
-                        let horizontalFallSpeed =
-                            velocityX *
-                            profile.horizontalScale *
-                            profile.fallHorizontalRate
-
-                        predictedPoint = CGPoint(
-                            x: apexX +
-                                horizontalFallSpeed *
-                                fallTime,
-
-                            y: apexY +
-                                profile.fallGravity *
-                                fallTime *
-                                fallTime
+                    measuredPoints.append(clampedPoint)
+                    if hasPresentationTimes {
+                        measuredPresentationTimes.append(
+                            rawSamples[index].presentationTime
                         )
                     }
-
-                    // 左右へ大きく画面外に出た場合
-                    if predictedPoint.x < -0.10 ||
-                        predictedPoint.x > 1.10 {
-
-                        break
-                    }
-
-                    // 上方向へ大きく画面外に出た場合
-                    if predictedPoint.y < -0.15 {
-                        break
-                    }
-
-                    // 頂点を過ぎて地面付近へ戻った場合
-                    if predictedPoint.y >=
-                        min(
-                            0.95,
-                            startPt.y + 0.03
-                        ) &&
-                        predictionTime >
-                        laserDuration + climbDuration {
-
-                        break
-                    }
-
-                    predictedPoints.append(
-                        predictedPoint
-                    )
-
-                    maximumRise = max(
-                        maximumRise,
-                        startPt.y - predictedPoint.y
+                }
+            } else {
+                measuredPoints.append(clampedPoint)
+                if hasPresentationTimes {
+                    measuredPresentationTimes.append(
+                        rawSamples[index].presentationTime
                     )
                 }
-
-
-                metrics.carryYards = max(
-                    5.0,
-                    min(
-                        320.0,
-                        metrics.ballSpeedMS *
-                        cos(launchAngleRadians) *
-                        4.2
-                    )
-                )
-
-                metrics.apexFeet = max(
-                    1.0,
-                    min(
-                        180.0,
-                        Double(maximumRise) * 280.0
-                    )
-                )
-
-                simulatedHangTime = min(
-                    6.0,
-                    max(1.0, Double(predictionTime))
-                )
-
-                tracerPointsNormalized = predictedPoints
-                camera.pointsToDraw = predictedPoints
             }
+        }
+
+        guard measuredPoints.count >= 2 else {
+            return
+        }
+
+        let fallbackFPS = Double(
+            max(isVideoMode ? activeVideoNominalFPS : 60.0, 1.0)
+        )
+        let fallbackMeasuredTime =
+            Double(max(1, measuredPoints.count - 1)) / fallbackFPS
+
+        let measuredTime: Double
+        if let firstTime = measuredPresentationTimes.first,
+           let lastTime = measuredPresentationTimes.last {
+            let duration = CMTimeGetSeconds(
+                CMTimeSubtract(lastTime, firstTime)
+            )
+            measuredTime =
+                duration > 0
+                ? duration
+                : fallbackMeasuredTime
+        } else {
+            measuredTime = fallbackMeasuredTime
+        }
+
+        let isPortraitSpace: Bool
+        if isVideoMode, let thumbSize = videoThumbnail?.size {
+            isPortraitSpace = thumbSize.height > thumbSize.width
+        } else {
+            isPortraitSpace = false
+        }
+
+        let simInput = BallisticSimulationInput(
+            measuredPoints: measuredPoints,
+            measuredDurationSeconds: measuredTime,
+            club: selectedClub,
+            horizontalFOVDegrees: camera.currentHorizontalFOVDegrees,
+            zoomScale: isVideoMode ? 1.0 : currentZoomScale,
+            isPortraitSpace: isPortraitSpace
+        )
+
+        let simResult = Self.simulate3DLaserTrajectory(simInput)
+        metrics = simResult.metrics
+        simulatedHangTime = simResult.hangTimeSeconds
+        tracerPointsNormalized = simResult.trajectoryPoints
+        camera.pointsToDraw = simResult.trajectoryPoints
+        startLiveTracerRevealAnimation(
+            measuredCount: measuredPoints.count,
+            allPoints: simResult.trajectoryPoints,
+            hangTime: simResult.hangTimeSeconds
+        )
+    }
+
+    func handleCameraVideoSaveFailure(
+        message: String,
+        failedRecordingURL: URL?
+    ) {
+        hintText = message
+        refreshRecoveredVideos()
+        if !isVideoMode,
+           phase == .armed,
+           let failedRecordingURL,
+           failedRecordingURL == armedRecordingURL {
+            armedRecordingURL = nil
+            phase = .idle
+            debugBoundingBoxNormalized = nil
+        }
+    }
+
+    private func startLiveTracerRevealAnimation(
+        measuredCount: Int,
+        allPoints: [CGPoint],
+        hangTime: Double
+    ) {
+        tracerRevealCompletionTask?.cancel()
+        tracerRevealCompletionTask = nil
+        guard allPoints.count >= 3 else {
+            tracerRevealSchedule = nil
+            return
+        }
+
+        let cum = TaperedTracerRibbon.cumulativeLengths(for: allPoints)
+        let totalLen = max(cum.last ?? 1.0, 0.0001)
+        let measuredIdx = min(max(0, measuredCount - 1), allPoints.count - 1)
+        let apexIdx = TaperedTracerRibbon.apexIndex(in: allPoints)
+
+        let startRatio = min(0.28, max(0.03, cum[measuredIdx] / totalLen))
+        let apexRatio = max(startRatio + 0.08, min(0.94, cum[apexIdx] / totalLen))
+        let totalDuration = min(4.8, max(2.6, hangTime * 0.88))
+        let climbDuration = totalDuration * 0.34
+
+        let schedule = TracerRevealSchedule(
+            startReferenceTime: Date().timeIntervalSinceReferenceDate,
+            totalDuration: totalDuration,
+            climbDuration: climbDuration,
+            startRatio: startRatio,
+            apexRatio: apexRatio
+        )
+        tracerRevealSchedule = schedule
+
+        let sleepNanos = UInt64((totalDuration + 0.02) * 1_000_000_000)
+        tracerRevealCompletionTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: sleepNanos)
+            guard !Task.isCancelled, let self else { return }
+            if self.tracerRevealSchedule == schedule {
+                self.tracerRevealSchedule = nil
+            }
+            self.tracerRevealCompletionTask = nil
+        }
+    }
     
     private func firstRealPointCoordinate() -> CGPoint { return self.lockedBallCenter ?? self.aimPointNormalized ?? CGPoint(x: 0.5, y: 0.72) }
 }
@@ -2976,9 +3807,14 @@ class MeasurementViewModel: ObservableObject {
 // MARK: - インポート動画専用のエクスポート処理
 extension MeasurementViewModel {
     private func exportImportedVideo(rawURL: URL) {
-        let compDataPoints = self.tracerPointsNormalized; let carry = self.metrics.carryYards; let speed = self.metrics.ballSpeedMS; let launch = self.metrics.launchDeg; let apex = self.metrics.apexFeet
+        let compDataPoints = self.tracerPointsNormalized
+        let carry = self.metrics.carryYards
+        let speed = self.metrics.ballSpeedMS
+        let launch = self.metrics.launchDeg
+        let apex = self.metrics.apexFeet
+        let includeMetricsOverlay = self.showMetricsOverlay
         let adjustedShotTime = max(0.0, self.videoShotTime - 0.03)
-        let animDuration = max(2.0, min(4.5, self.simulatedHangTime * 0.8))
+        let targetHangTime = max(2.6, min(5.4, self.simulatedHangTime * 0.90))
         activeExportVideoURLs.insert(rawURL)
 
         Task { [weak self] in
@@ -3034,81 +3870,130 @@ extension MeasurementViewModel {
                 let videoLayer = CALayer(); videoLayer.frame = parentLayer.bounds
                 let overlayLayer = CALayer(); overlayLayer.frame = parentLayer.bounds
                 parentLayer.addSublayer(videoLayer); parentLayer.addSublayer(overlayLayer)
-                let tracerLayer = CAShapeLayer(); tracerLayer.frame = overlayLayer.bounds; tracerLayer.fillColor = UIColor.clear.cgColor; tracerLayer.strokeColor = UIColor(red: 0.9, green: 0.1, blue: 0.4, alpha: 0.90).cgColor; tracerLayer.lineWidth = 20.0; tracerLayer.lineCap = .round; tracerLayer.lineJoin = .round; tracerLayer.strokeEnd = 0.0
                 
-                var apexIndex = 0; var minNormalizedY: CGFloat = 1.0; var totalLength: CGFloat = 0.0; var dists: [CGFloat] = []
-                
+                let apexIndex = TaperedTracerRibbon.apexIndex(in: compDataPoints)
+                let assetDurationSeconds = max(0.5, CMTimeGetSeconds(timeRange.duration))
+                let availableFlightWindow = max(1.1, assetDurationSeconds - adjustedShotTime - 0.25)
+                let animDuration = min(targetHangTime, availableFlightWindow)
+                var climbDuration = animDuration * 0.36
+                var dropBubbleFraction = 0.85
+
                 if compDataPoints.count > 1 {
-                    let path = UIBezierPath(); var prevMapped: CGPoint? = nil
-                    for (i, p) in compDataPoints.enumerated() {
-                        if p.y < minNormalizedY { minNormalizedY = p.y; apexIndex = i }
-                        let mappedX = p.x * renderSize.width; let mappedY = (1.0 - p.y) * renderSize.height; let currMapped = CGPoint(x: mappedX, y: mappedY)
-                        if i == 0 { path.move(to: currMapped); dists.append(0.0) } else { path.addLine(to: currMapped); totalLength += hypot(currMapped.x - prevMapped!.x, currMapped.y - prevMapped!.y); dists.append(totalLength) }
-                        prevMapped = currMapped
-                    }
-                    tracerLayer.path = path.cgPath
-                    
-                    // ★ 修正: 全てを単一の美しい減速カーブに統合してカクつきを完全排除
-                    let animation = CAKeyframeAnimation(keyPath: "strokeEnd")
-                    animation.values = [0.0, 1.0]
-                    animation.keyTimes = [0.0, 1.0]
-                    // 究極の1発 Ease-Out (打ち出しは超高速で直線的、後半にかけて一度も止まることなく滑らかに減速)
-                    animation.timingFunctions = [CAMediaTimingFunction(controlPoints: 0.1, 1.0, 0.4, 1.0)]
-                    animation.duration = animDuration
-                    animation.beginTime = AVCoreAnimationBeginTimeAtZero + adjustedShotTime
-                    animation.isRemovedOnCompletion = false
-                    animation.fillMode = .both
-                    tracerLayer.add(animation, forKey: "drawTracer")
+                    let ribbonBuild = TaperedTracerRibbon.buildCoreAnimationLayers(
+                        normalizedPoints: compDataPoints,
+                        renderSize: renderSize,
+                        beginTime: adjustedShotTime,
+                        totalDuration: animDuration
+                    )
+                    climbDuration = ribbonBuild.climbDuration
+                    dropBubbleFraction = ribbonBuild.dropBubbleTimeFraction
+                    overlayLayer.addSublayer(ribbonBuild.layer)
                 }
-                overlayLayer.addSublayer(tracerLayer)
                 
                 let apexPointNorm = compDataPoints.indices.contains(apexIndex) ? compDataPoints[apexIndex] : CGPoint(x: 0.5, y: 0.4); let lastPointNorm = compDataPoints.last ?? CGPoint(x: 0.6, y: 0.6)
                 let apexX = apexPointNorm.x * renderSize.width; let apexY = (1.0 - apexPointNorm.y) * renderSize.height
                 let carryX = lastPointNorm.x * renderSize.width; let carryY = (1.0 - lastPointNorm.y) * renderSize.height; let isTooClose = hypot(apexX - carryX, apexY - carryY) < (renderSize.width * 0.15)
                 
-                // バブル出現の動的計算（1カーブの進行度に合わせる）
-                let totalPoints = max(1, compDataPoints.count - 1)
-                let t_apex = Double(apexIndex) / Double(totalPoints)
-                let timeToApex = max(0.05, t_apex * 0.40)
-                let timeToDropPoint = timeToApex + (1.0 - timeToApex) * 0.45
+                if includeMetricsOverlay && carry > 0 {
+                    let bubble = self.createStyledBubbleLayer(
+                        text: Self.apexText(apexFeet: apex),
+                        gradientColors: [UIColor(red: 0.16, green: 0.38, blue: 0.64, alpha: 0.90).cgColor, UIColor(red: 0.08, green: 0.20, blue: 0.38, alpha: 0.95).cgColor],
+                        renderSize: renderSize
+                    )
+                    let finalX = isTooClose ? (apexX - bubble.bounds.width - 20) : (apexX - bubble.bounds.width - 15)
+                    let finalY = isTooClose ? (apexY + 50) : (apexY + 20)
+                    var bubbleY = finalY + bubble.bounds.height / 2
+                    if bubbleY > renderSize.height - (bubble.bounds.height / 2) - 10 {
+                        bubbleY = renderSize.height - (bubble.bounds.height / 2) - 10
+                    }
+                    bubble.position = CGPoint(x: finalX + bubble.bounds.width / 2, y: bubbleY)
+                    self.addAnimationToLayer(bubble, beginTime: adjustedShotTime + climbDuration)
+                    overlayLayer.addSublayer(bubble)
+
+                    let speedBubble = self.createStyledBubbleLayer(
+                        text: Self.speedAndLaunchText(speedMS: speed, launchDeg: launch),
+                        gradientColors: [UIColor(red: 0.10, green: 0.25, blue: 0.45, alpha: 0.85).cgColor, UIColor(red: 0.05, green: 0.12, blue: 0.25, alpha: 0.90).cgColor],
+                        renderSize: renderSize
+                    )
+                    let firstPt = compDataPoints.first ?? CGPoint(x: 0.5, y: 0.8)
+                    speedBubble.position = CGPoint(
+                        x: firstPt.x * renderSize.width + 15 + speedBubble.bounds.width / 2,
+                        y: (1.0 - firstPt.y) * renderSize.height - 30 + speedBubble.bounds.height / 2
+                    )
+                    self.addAnimationToLayer(speedBubble, beginTime: adjustedShotTime + 0.08)
+                    overlayLayer.addSublayer(speedBubble)
+
+                    let carryBubble = self.createStyledBubbleLayer(
+                        text: Self.carryText(carryYards: carry),
+                        gradientColors: [UIColor(red: 0.12, green: 0.42, blue: 0.22, alpha: 0.90).cgColor, UIColor(red: 0.05, green: 0.22, blue: 0.10, alpha: 0.95).cgColor],
+                        renderSize: renderSize
+                    )
+                    let carryFinalX = isTooClose ? (carryX + 15) : (carryX - carryBubble.bounds.width * 0.5)
+                    let carryFinalY = isTooClose ? (carryY - carryBubble.bounds.height * 0.5) : (carryY + 30)
+                    carryBubble.position = CGPoint(
+                        x: carryFinalX + carryBubble.bounds.width / 2,
+                        y: carryFinalY + carryBubble.bounds.height / 2
+                    )
+                    self.addAnimationToLayer(carryBubble, beginTime: adjustedShotTime + (animDuration * dropBubbleFraction))
+                    overlayLayer.addSublayer(carryBubble)
+                }
                 
-                if carry > 0 {
-                    let bubble = createStyledBubbleLayer(text: String(format: "APEX  %.0f ft", apex), gradientColors: [UIColor(red: 0.16, green: 0.38, blue: 0.64, alpha: 0.90).cgColor, UIColor(red: 0.08, green: 0.20, blue: 0.38, alpha: 0.95).cgColor], renderSize: renderSize)
-                    let finalX = isTooClose ? (apexX - bubble.bounds.width - 20) : (apexX - bubble.bounds.width - 15); let finalY = isTooClose ? (apexY + 50) : (apexY + 20)
-                    var bubbleY = finalY + bubble.bounds.height / 2; if bubbleY > renderSize.height - (bubble.bounds.height / 2) - 10 { bubbleY = renderSize.height - (bubble.bounds.height / 2) - 10 }
-                    bubble.position = CGPoint(x: finalX + bubble.bounds.width/2, y: bubbleY)
-                    self.addAnimationToLayer(bubble, beginTime: adjustedShotTime + (animDuration * timeToApex)); overlayLayer.addSublayer(bubble)
-                }
-                if carry > 0 {
-                    let bubble = createStyledBubbleLayer(text: String(format: "BALL SPEED %.1f m/s  /  LAUNCH %.1f°", speed, launch), gradientColors: [UIColor(red: 0.10, green: 0.25, blue: 0.45, alpha: 0.85).cgColor, UIColor(red: 0.05, green: 0.12, blue: 0.25, alpha: 0.90).cgColor], renderSize: renderSize)
-                    let firstPt = compDataPoints.first ?? CGPoint(x:0.5, y:0.8); bubble.position = CGPoint(x: firstPt.x * renderSize.width + 15 + bubble.bounds.width/2, y: (1.0 - firstPt.y) * renderSize.height - 30 + bubble.bounds.height/2)
-                    self.addAnimationToLayer(bubble, beginTime: adjustedShotTime + 0.05); overlayLayer.addSublayer(bubble)
-                }
-                if carry > 0 {
-                    let bubble = createStyledBubbleLayer(text: String(format: "CARRY %.0f yds", carry), gradientColors: [UIColor(red: 0.12, green: 0.42, blue: 0.22, alpha: 0.90).cgColor, UIColor(red: 0.05, green: 0.22, blue: 0.10, alpha: 0.95).cgColor], renderSize: renderSize)
-                    let finalX = isTooClose ? (carryX + 15) : (carryX - bubble.bounds.width * 0.5); let finalY = isTooClose ? (carryY - bubble.bounds.height * 0.5) : (carryY + 30)
-                    bubble.position = CGPoint(x: finalX + bubble.bounds.width/2, y: finalY + bubble.bounds.height/2)
-                    self.addAnimationToLayer(bubble, beginTime: adjustedShotTime + (animDuration * timeToDropPoint)); overlayLayer.addSublayer(bubble)
-                }
-                
-                let videoComp = AVMutableVideoComposition(); videoComp.renderSize = renderSize; videoComp.frameDuration = CMTime(value: 1, timescale: 60)
-                let instruction = AVMutableVideoCompositionInstruction(); instruction.timeRange = timeRange; let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: compVideoTrack); layerInstruction.setTransform(normalizedTransform, at: .zero); instruction.layerInstructions = [layerInstruction]
-                videoComp.instructions = [instruction] as [AVVideoCompositionInstructionProtocol]
-                videoComp.animationTool = AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: videoLayer, in: parentLayer)
+                var layerConfig = AVVideoCompositionLayerInstruction.Configuration(assetTrack: compVideoTrack)
+                layerConfig.setTransform(normalizedTransform, at: .zero)
+                let layerInstruction = AVVideoCompositionLayerInstruction(configuration: layerConfig)
+
+                let instructionConfig = AVVideoCompositionInstruction.Configuration(
+                    backgroundColor: nil,
+                    enablePostProcessing: true,
+                    layerInstructions: [layerInstruction],
+                    requiredSourceSampleDataTrackIDs: [],
+                    timeRange: timeRange
+                )
+                let instruction = AVVideoCompositionInstruction(configuration: instructionConfig)
+
+                var videoCompConfig = try await AVVideoComposition.Configuration(for: composition)
+                videoCompConfig.renderSize = renderSize
+                videoCompConfig.frameDuration = CMTime(value: 1, timescale: 60)
+                videoCompConfig.instructions = [instruction]
+                videoCompConfig.animationTool = AVVideoCompositionCoreAnimationTool(
+                    postProcessingAsVideoLayer: videoLayer,
+                    in: parentLayer
+                )
+                let videoComp = AVVideoComposition(configuration: videoCompConfig)
                 
                 let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "_import_composite.mp4")
                 guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
                     finishExportCleanup()
                     return
                 }
-                export.videoComposition = videoComp; export.outputURL = outURL; export.outputFileType = .mp4
-                await export.export()
-                if export.status == .completed {
-                    self.saveToPhotos(url: outURL) {
-                        try? FileManager.default.removeItem(at: outURL)
+                export.videoComposition = videoComp
+                do {
+                    try await export.export(to: outURL, as: .mp4)
+                    self.saveToPhotos(url: outURL) { [weak self] saved, failureMessage in
+                        if saved {
+                            try? FileManager.default.removeItem(at: outURL)
+                            DispatchQueue.main.async {
+                                self?.hintText = "動画をカメラロールに保存しました！"
+                            }
+                        } else {
+                            let preserved = CameraManager.preserveFileIfNonEmpty(
+                                at: outURL,
+                                recoveryDirectory: self?.recoveryDirectoryURL
+                            )
+                            DispatchQueue.main.async {
+                                guard let self else { return }
+                                self.refreshRecoveredVideos()
+                                let base = failureMessage ?? "保存に失敗しました"
+                                if preserved != nil {
+                                    self.hintText = "\(base)（未保存一覧から再保存できます）"
+                                } else {
+                                    self.hintText = base
+                                }
+                            }
+                        }
                         finishExportCleanup()
                     }
-                } else {
+                } catch {
                     try? FileManager.default.removeItem(at: outURL)
                     finishExportCleanup()
                     DispatchQueue.main.async { self.hintText = "動画の合成に失敗しました" }
@@ -3136,20 +4021,33 @@ extension MeasurementViewModel {
         layer.opacity = 0.0; let anim = CABasicAnimation(keyPath: "opacity"); anim.fromValue = 0.0; anim.toValue = 1.0; anim.duration = 0.15; anim.beginTime = AVCoreAnimationBeginTimeAtZero + beginTime; anim.isRemovedOnCompletion = false; anim.fillMode = .both; layer.add(anim, forKey: "show")
     }
 
-    private func saveToPhotos(url: URL, completion: (() -> Void)? = nil) {
-        PHPhotoLibrary.requestAuthorization { [weak self] status in
+    private nonisolated static func defaultSaveVideoToPhotos(
+        url: URL,
+        completion: @escaping (Bool, String?) -> Void
+    ) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
-                completion?()
+                completion(false, "写真への保存権限がありません")
                 return
             }
             PHPhotoLibrary.shared().performChanges({
                 PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
             }) { saved, _ in
-                DispatchQueue.main.async {
-                    self?.hintText = saved ? "動画をカメラロールに保存しました！" : "保存に失敗しました"
+                if saved {
+                    completion(true, nil)
+                } else {
+                    completion(false, "保存に失敗しました")
                 }
-                completion?()
             }
+        }
+    }
+
+    private func saveToPhotos(
+        url: URL,
+        completion: ((Bool, String?) -> Void)? = nil
+    ) {
+        photoLibrarySaver(url) { saved, failureMessage in
+            completion?(saved, failureMessage)
         }
     }
 }

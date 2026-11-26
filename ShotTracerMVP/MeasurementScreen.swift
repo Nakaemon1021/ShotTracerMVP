@@ -27,8 +27,11 @@ struct ImportedVideoFile: Transferable {
 }
 
 struct MeasurementScreen: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var vm = MeasurementViewModel()
     @State private var selectedItem: PhotosPickerItem?
+    @State private var isScreenVisible = false
+    @State private var showRecoveredVideosSheet = false
 
     var body: some View {
         ZStack {
@@ -41,10 +44,13 @@ struct MeasurementScreen: View {
                     vm.camera.setPreviewLayer(layer)
                 }
                 .onAppear {
+                    isScreenVisible = true
+                    vm.refreshRecoveredVideos()
                     vm.camera.start()
                     vm.selectedClub = "Driver" // デフォルト
                 }
                 .onDisappear {
+                    isScreenVisible = false
                     vm.stopMeasurement()
                 }
                 
@@ -90,9 +96,14 @@ struct MeasurementScreen: View {
                 GeometryReader { geo in
                     let screenW = geo.size.width
                     let screenH = geo.size.height
+                    let displayTracerPoints = displayNormalizedPoints(
+                        vm.tracerPointsNormalized,
+                        containerSize: geo.size,
+                        thumbnailSize: vm.videoThumbnail?.size
+                    )
                     
                     if vm.phase == .searching ||
-                        vm.phase == .waitingForNextBall {
+                        (vm.phase == .waitingForNextBall && displayTracerPoints.count < 2) {
                         TargetGuideOverlay()
                     }
                     
@@ -118,54 +129,77 @@ struct MeasurementScreen: View {
                             )
                         }
                     }
-                    
-                    let displayTracerPoints = displayNormalizedPoints(
-                        vm.tracerPointsNormalized,
-                        containerSize: geo.size,
-                        thumbnailSize: vm.videoThumbnail?.size
-                    )
 
-                    // リアルタイム弾道トレーサー
-                    TracerOverlayGlow(
-                        pointsNormalized: displayTracerPoints,
-                        color: Color(red: 1.0, green: 0.0, blue: 0.35),
-                        opacity: vm.tracerOpacity,
-                        width: vm.tracerWidth,
-                        glowWidth: vm.tracerGlowWidth,
-                        glowOpacity: vm.tracerGlowOpacity,
-                        glowBlur: vm.tracerGlowBlur
-                    )
-                    
-                    // リアルタイムPGAツアーステータステロップ
-                    if vm.metrics.carryYards > 0 && displayTracerPoints.count > 1 {
-                        let layout = calculateLayout(points: displayTracerPoints, width: screenW, height: screenH)
-                        
-                        PopupBubbleView(
-                            text: String(format: "BALL SPEED %.1f m/s  /  LAUNCH %.1f°", vm.metrics.ballSpeedMS, vm.metrics.launchDeg),
-                            gradientColors: [Color(red: 0.10, green: 0.25, blue: 0.45), Color(red: 0.05, green: 0.12, blue: 0.25)],
-                            arrowDirection: .left
-                        )
-                        .position(x: layout.startX + 145, y: layout.startY - 30)
-                        
-                        PopupBubbleView(
-                            text: String(format: "APEX  %.0f ft", vm.metrics.apexFeet),
-                            gradientColors: [Color(red: 0.16, green: 0.38, blue: 0.64), Color(red: 0.08, green: 0.20, blue: 0.38)],
-                            arrowDirection: layout.isTooClose ? .bottomRight : .right
-                        )
-                        .position(
-                            x: layout.isTooClose ? (layout.apexX - 60) : (layout.apexX - 50),
-                            y: layout.isTooClose ? (layout.apexY - 50) : (layout.apexY - 30)
-                        )
-                        
-                        PopupBubbleView(
-                            text: String(format: "CARRY %.0f yds", vm.metrics.carryYards),
-                            gradientColors: [Color(red: 0.12, green: 0.42, blue: 0.22), Color(red: 0.05, green: 0.22, blue: 0.10)],
-                            arrowDirection: layout.isTooClose ? .left : .bottom
-                        )
-                        .position(
-                            x: layout.isTooClose ? (layout.carryX + 60) : layout.carryX,
-                            y: layout.isTooClose ? layout.carryY : (layout.carryY - 45)
-                        )
+                    let isTimelinePaused =
+                        (vm.tracerRevealSchedule == nil) ||
+                        !isScreenVisible ||
+                        (scenePhase != .active)
+
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isTimelinePaused)) { context in
+                        let nowRef = context.date.timeIntervalSinceReferenceDate
+                        let revealProgress = vm.tracerRevealSchedule?.progress(at: nowRef) ?? 1.0
+                        let isScheduleDone = vm.tracerRevealSchedule?.isCompleted(at: nowRef) ?? false
+
+                        ZStack {
+                            // リアルタイム遠近テーパー付き3Dレーザー弾道トレーサー
+                            TracerOverlayGlow(
+                                pointsNormalized: displayTracerPoints,
+                                color: vm.tracerColor,
+                                opacity: vm.tracerOpacity,
+                                width: vm.tracerWidth,
+                                glowWidth: vm.tracerGlowWidth,
+                                glowOpacity: vm.tracerGlowOpacity,
+                                glowBlur: vm.tracerGlowBlur,
+                                revealProgress: revealProgress,
+                                isSimulatedTrajectory: vm.phase != .shotTracking
+                            )
+
+                            // リアルタイムPGAツアーステータステロップ（ON/OFF 切替 ＆ 弾道進行同期）
+                            if vm.showMetricsOverlay && vm.metrics.carryYards > 0 && displayTracerPoints.count > 1 {
+                                let layout = calculateLayout(points: displayTracerPoints, width: screenW, height: screenH)
+
+                                if revealProgress >= 0.06 {
+                                    PopupBubbleView(
+                                        text: MeasurementViewModel.speedAndLaunchText(
+                                            speedMS: vm.metrics.ballSpeedMS,
+                                            launchDeg: vm.metrics.launchDeg
+                                        ),
+                                        gradientColors: [Color(red: 0.10, green: 0.25, blue: 0.45), Color(red: 0.05, green: 0.12, blue: 0.25)],
+                                        arrowDirection: .left
+                                    )
+                                    .position(x: layout.startX + 145, y: layout.startY - 30)
+                                }
+
+                                if revealProgress >= 0.58 {
+                                    PopupBubbleView(
+                                        text: MeasurementViewModel.apexText(apexFeet: vm.metrics.apexFeet),
+                                        gradientColors: [Color(red: 0.16, green: 0.38, blue: 0.64), Color(red: 0.08, green: 0.20, blue: 0.38)],
+                                        arrowDirection: layout.isTooClose ? .bottomRight : .right
+                                    )
+                                    .position(
+                                        x: layout.isTooClose ? (layout.apexX - 60) : (layout.apexX - 50),
+                                        y: layout.isTooClose ? (layout.apexY - 50) : (layout.apexY - 30)
+                                    )
+                                }
+
+                                if revealProgress >= 0.90 {
+                                    PopupBubbleView(
+                                        text: MeasurementViewModel.carryText(carryYards: vm.metrics.carryYards),
+                                        gradientColors: [Color(red: 0.12, green: 0.42, blue: 0.22), Color(red: 0.05, green: 0.22, blue: 0.10)],
+                                        arrowDirection: layout.isTooClose ? .left : .bottom
+                                    )
+                                    .position(
+                                        x: layout.isTooClose ? (layout.carryX + 60) : layout.carryX,
+                                        y: layout.isTooClose ? layout.carryY : (layout.carryY - 45)
+                                    )
+                                }
+                            }
+                        }
+                        .onChange(of: isScheduleDone) { _, done in
+                            if done {
+                                vm.completeTracerRevealIfNeeded(at: nowRef)
+                            }
+                        }
                     }
                 }
             }
@@ -213,7 +247,7 @@ struct MeasurementScreen: View {
             VStack {
                 HStack {
                     Menu {
-                        ForEach(["Driver", "3W", "5W", "7I", "9I", "PW", "SW", "Toy/Indoor"], id: \.self) { club in
+                        ForEach(MeasurementViewModel.supportedClubs, id: \.self) { club in
                             Button(club) {
                                 vm.selectedClub = club
                             }
@@ -231,6 +265,43 @@ struct MeasurementScreen: View {
                     }
                     
                     Spacer()
+
+                    if !vm.recoveredVideos.isEmpty {
+                        Button {
+                            vm.refreshRecoveredVideos()
+                            showRecoveredVideosSheet = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90")
+                                    .font(.caption)
+                                Text("未保存 \(vm.recoveredVideos.count)")
+                                    .font(.caption)
+                                    .bold()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color.orange.opacity(0.88))
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
+                        }
+                    }
+                    
+                    Button {
+                        vm.showMetricsOverlay.toggle()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: vm.showMetricsOverlay ? "tag.fill" : "tag.slash.fill")
+                                .font(.caption)
+                            Text(vm.showMetricsOverlay ? "STATS ON" : "STATS OFF")
+                                .font(.caption)
+                                .bold()
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(vm.showMetricsOverlay ? Color.blue.opacity(0.85) : Color.black.opacity(0.6))
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                    }
                     
                     HStack(spacing: 4) {
                         zoomButton("1x", scale: 1.0)
@@ -305,6 +376,16 @@ struct MeasurementScreen: View {
         .statusBar(hidden: true)
         .persistentSystemOverlays(.hidden)
         .ignoresSafeArea()
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                vm.refreshRecoveredVideos()
+            } else {
+                vm.finishTracerRevealImmediately()
+            }
+        }
+        .sheet(isPresented: $showRecoveredVideosSheet) {
+            RecoveredVideosSheet(vm: vm)
+        }
     }
     
     private struct LayoutData {
@@ -629,11 +710,13 @@ struct BottomControlBar: View {
                 Text(vm.phase.rawValue)
                     .bold()
                     .font(.system(size: 10))
+                    .foregroundStyle(.white)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(Color.white.opacity(0.15))
+            .background(Color.black.opacity(0.6))
             .clipShape(Capsule())
+            .allowsHitTesting(false)
 
             Spacer()
 
@@ -659,16 +742,21 @@ struct BottomControlBar: View {
             .buttonStyle(.borderedProminent)
             .tint(.orange)
 
-            Button("Reset") {
+            Button {
                 vm.resetTracer()
+            } label: {
+                Text("Reset")
+                    .font(.footnote)
+                    .bold()
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.black.opacity(0.6))
+                    .clipShape(Capsule())
             }
-            .buttonStyle(.bordered)
-            .font(.footnote)
-            .foregroundStyle(.primary)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
     }
 
     private var statusColor: Color {
@@ -687,6 +775,73 @@ struct BottomControlBar: View {
 
         case .waitingForNextBall:
             return .orange
+        }
+    }
+}
+
+struct RecoveredVideosSheet: View {
+    @ObservedObject var vm: MeasurementViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    private static let dateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .medium
+        return formatter
+    }()
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if vm.recoveredVideos.isEmpty {
+                    ContentUnavailableView(
+                        "未保存の動画はありません",
+                        systemImage: "checkmark.circle",
+                        description: Text("すべての退避動画が保存されました。")
+                    )
+                } else {
+                    List(vm.recoveredVideos) { item in
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.fileName)
+                                    .font(.subheadline)
+                                    .bold()
+                                    .lineLimit(1)
+                                Text(
+                                    "\(Self.dateFormatter.string(from: item.createdAt))  •  \(ByteCountFormatter.string(fromByteCount: item.fileSizeBytes, countStyle: .file))"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+
+                            if vm.resavingVideoPaths.contains(item.id) {
+                                ProgressView()
+                            } else {
+                                Button("再保存") {
+                                    vm.resaveRecoveredVideo(item)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            .navigationTitle("未保存の動画")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("閉じる") {
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                vm.refreshRecoveredVideos()
+            }
         }
     }
 }

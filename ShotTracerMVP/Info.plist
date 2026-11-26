@@ -8,5 +8,9 @@
 	<string>ショットのインパクト音を検出して弾道計測の精度を高めるためにマイクを使用します。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>スイング動画を自動保存するために使用します</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 </dict>
 </plist>
