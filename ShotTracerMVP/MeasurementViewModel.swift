@@ -55,6 +55,14 @@ class MeasurementViewModel: ObservableObject {
         }
     }
 
+    nonisolated struct PermissionPrompt: Identifiable, Equatable {
+        let id = UUID()
+        let kind: CameraManager.MediaPermissionKind
+        let message: String
+    }
+
+    private static let captureQualityPresetKey = "camera.captureQualityPreset"
+
     @Published var hintText: String = "カメラをボールに向けてください"
     @Published var phase: TrackingPhase = .idle
     @Published var metrics = ShotMetrics()
@@ -66,6 +74,27 @@ class MeasurementViewModel: ObservableObject {
     @Published private(set) var tracerRevealSchedule: TracerRevealSchedule? = nil
     @Published private(set) var recoveredVideos: [CameraManager.RecoveredVideoItem] = []
     @Published private(set) var resavingVideoPaths: Set<String> = []
+    @Published var activePermissionPrompt: PermissionPrompt? = nil
+    @Published private(set) var isCameraPermissionDenied: Bool = false
+    @Published private(set) var isMicrophonePermissionDenied: Bool = false
+    @Published private(set) var isPhotoAddPermissionDenied: Bool = false
+    @Published private(set) var captureQualityPreset: CameraManager.CaptureQualityPreset = .hd1080p60
+    @Published private(set) var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
+    @Published private(set) var isSessionInterrupted: Bool = false
+
+    var canBeginMeasurementGate: (() -> Bool)?
+    var onShotCompleted: (() -> Void)?
+
+    var thermalWarningMessage: String? {
+        switch thermalState {
+        case .serious:
+            return "本体温度の上昇を検知したため、発熱抑制モード（省電力FPS）で動作中です"
+        case .critical:
+            return "本体が高温です。安全のためフレームレートと検出頻度を制限しています"
+        default:
+            return nil
+        }
+    }
 
     var tracerRevealProgress: CGFloat {
         guard let schedule = tracerRevealSchedule else { return 1.0 }
@@ -472,23 +501,9 @@ class MeasurementViewModel: ObservableObject {
     private var activeExportVideoURLs: Set<URL> = []
     private var videoAnalysisTask: Task<Void, Never>?
 
-    private lazy var golfBallDetector: VNCoreMLModel? = {
-        guard let modelURL = Bundle.main.url(
-            forResource: "MyObjectDetector 5",
-            withExtension: "mlmodelc"
-        ) else {
-            print("❌ Core ML model MyObjectDetector 5.mlmodelc was not found.")
-            return nil
-        }
-
-        do {
-            return try VNCoreMLModel(
-                for: MLModel(contentsOf: modelURL)
-            )
-        } catch {
-            print("❌ Core ML model load failed: \(error)")
-            return nil
-        }
+    // B1 & B2: 共有Core MLモデルから生成したVNCoreMLRequestを再利用
+    private lazy var flightCoreMLRequest: VNCoreMLRequest? = {
+        GolfBallDetectorService.shared.makeReusableRequest()
     }()
 
     init(
@@ -497,14 +512,120 @@ class MeasurementViewModel: ObservableObject {
     ) {
         self.recoveryDirectoryURL = recoveryDirectoryURL
         self.photoLibrarySaver = photoLibrarySaver ?? Self.defaultSaveVideoToPhotos
+        if let rawPreset = UserDefaults.standard.string(forKey: Self.captureQualityPresetKey),
+           let savedPreset = CameraManager.CaptureQualityPreset(rawValue: rawPreset) {
+            self.captureQualityPreset = savedPreset
+        } else {
+            self.captureQualityPreset = .hd1080p60
+        }
+        camera.setCaptureQualityPreset(captureQualityPreset)
         setupCallbacks()
         refreshRecoveredVideos()
+        refreshPermissionStatuses()
     }
 
     deinit {
         tracerRevealCompletionTask?.cancel()
         videoAnalysisTask?.cancel()
         removeCurrentImportedVideo()
+    }
+
+    func refreshPermissionStatuses() {
+        let camStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        let photoStatus = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+
+        isCameraPermissionDenied = (camStatus == .denied || camStatus == .restricted)
+        isMicrophonePermissionDenied = (micStatus == .denied || micStatus == .restricted)
+        isPhotoAddPermissionDenied = (photoStatus == .denied || photoStatus == .restricted)
+
+        if let current = activePermissionPrompt {
+            switch current.kind {
+            case .camera where !isCameraPermissionDenied:
+                activePermissionPrompt = nil
+            case .microphone where !isMicrophonePermissionDenied:
+                activePermissionPrompt = nil
+            case .photoLibraryAdd where !isPhotoAddPermissionDenied:
+                activePermissionPrompt = nil
+            default:
+                break
+            }
+        }
+    }
+
+    func dismissPermissionPrompt() {
+        activePermissionPrompt = nil
+    }
+
+    func openSystemSettings() {
+        guard let settingsURL = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(settingsURL)
+    }
+
+    @discardableResult
+    func setCaptureQualityPreset(
+        _ preset: CameraManager.CaptureQualityPreset,
+        isProUnlocked: Bool
+    ) -> Bool {
+        if preset == .uhd4k60 && !isProUnlocked {
+            captureQualityPreset = .hd1080p60
+            UserDefaults.standard.set(CameraManager.CaptureQualityPreset.hd1080p60.rawValue, forKey: Self.captureQualityPresetKey)
+            camera.setCaptureQualityPreset(.hd1080p60)
+            return false
+        }
+        captureQualityPreset = preset
+        UserDefaults.standard.set(preset.rawValue, forKey: Self.captureQualityPresetKey)
+        camera.setCaptureQualityPreset(preset)
+        return true
+    }
+
+    func syncCaptureQuality(isProUnlocked: Bool) {
+        if !isProUnlocked && captureQualityPreset == .uhd4k60 {
+            captureQualityPreset = .hd1080p60
+            UserDefaults.standard.set(CameraManager.CaptureQualityPreset.hd1080p60.rawValue, forKey: Self.captureQualityPresetKey)
+        }
+        camera.setCaptureQualityPreset(captureQualityPreset)
+    }
+
+    func handleScenePhaseChange(_ newPhase: ScenePhase, isScreenVisible: Bool) {
+        switch newPhase {
+        case .active:
+            refreshRecoveredVideos()
+            refreshPermissionStatuses()
+            guard isScreenVisible, !isVideoMode else { return }
+            let camStatus = AVCaptureDevice.authorizationStatus(for: .video)
+            if camStatus == .authorized {
+                camera.resumeFromForegroundIfNeeded()
+                if phase == .idle && hintText.contains("許可") {
+                    hintText = "ボールをタップ、またはAuto Modeを開始"
+                }
+            }
+        case .inactive:
+            finishTracerRevealImmediately()
+        case .background:
+            finishTracerRevealImmediately()
+            if isVideoMode {
+                if phase == .shotTracking {
+                    forceEndAndSave()
+                } else if phase == .armed {
+                    videoAnalysisTask?.cancel()
+                    videoAnalysisTask = nil
+                    phase = .idle
+                    debugBoundingBoxNormalized = nil
+                    hintText = "動画内のボールをタップして解析開始"
+                }
+            } else {
+                armedRecordingURL = nil
+                isRecording = false
+                debugBoundingBoxNormalized = nil
+                if phase == .searching || phase == .armed || phase == .waitingForNextBall {
+                    phase = .idle
+                }
+                camera.pauseForBackground()
+            }
+        @unknown default:
+            break
+        }
     }
 
     func refreshRecoveredVideos() {
@@ -997,6 +1118,9 @@ class MeasurementViewModel: ObservableObject {
     }
 
     func armTracking(atPixelPoint point: CGPoint, in containerSize: CGSize = .zero) {
+        if let gate = canBeginMeasurementGate, !gate() {
+            return
+        }
         finishTracerRevealImmediately()
         isWaitingToSearchForNextBall = false
         tracerPointsNormalized.removeAll()
@@ -1074,6 +1198,9 @@ class MeasurementViewModel: ObservableObject {
     }
 
     func startAutoMode() {
+        if let gate = canBeginMeasurementGate, !gate() {
+            return
+        }
         if isVideoMode {
             videoAnalysisTask?.cancel()
             videoAnalysisTask = nil
@@ -1155,6 +1282,7 @@ class MeasurementViewModel: ObservableObject {
         isWaitingToSearchForNextBall = false
         armedRecordingURL = nil
         self.runBallisticSimulation()
+        self.onShotCompleted?()
         let savedPoints = self.tracerPointsNormalized
         self.phase = .idle
         self.hintText = "計測完了（手動）：弾道を予測保存します"
@@ -1185,9 +1313,14 @@ class MeasurementViewModel: ObservableObject {
         let asset = AVURLAsset(url: url)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
+        // B6: 4K動画のフル解像度サムネイル展開によるメモリ急増を防ぐ
+        generator.maximumSize = CGSize(width: 1920, height: 1920)
         let time = CMTime(seconds: 0.1, preferredTimescale: 600)
         generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { [weak self] _, cgImage, _, result, error in
-            if let error = error { print("Thumbnail Generation Error: \(error)"); return }
+            if let error = error {
+                AppLogger.error("Thumbnail Generation Error: \(error)", category: .export)
+                return
+            }
             guard let cgImage = cgImage, result == .succeeded else { return }
             let uiImage = UIImage(cgImage: cgImage)
             DispatchQueue.main.async {
@@ -1216,7 +1349,7 @@ class MeasurementViewModel: ObservableObject {
         } catch CocoaError.fileNoSuchFile {
             // 一時領域はOSが先に削除する場合がある。
         } catch {
-            print("Imported video cleanup failed: \(error)")
+            AppLogger.error("Imported video cleanup failed: \(error)", category: .export)
         }
     }
 
@@ -1379,15 +1512,12 @@ class MeasurementViewModel: ObservableObject {
         orientation: CGImagePropertyOrientation = .up,
         searchBox: CGRect
     ) -> CoreMLFlightDetection {
-        guard let golfBallDetector else {
+        guard let request = flightCoreMLRequest else {
             return CoreMLFlightDetection(
                 candidate: nil,
                 diagnostics: ["🤖 CORE ML REJECTED reason:model-unavailable"]
             )
         }
-
-        let request = VNCoreMLRequest(model: golfBallDetector)
-        request.imageCropAndScaleOption = .scaleFill
 
         do {
             try VNImageRequestHandler(
@@ -1395,7 +1525,7 @@ class MeasurementViewModel: ObservableObject {
                 orientation: orientation
             ).perform([request])
         } catch {
-            print("❌ Core ML request failed: \(error)")
+            AppLogger.error("❌ Core ML request failed: \(error)", category: .vision)
             return CoreMLFlightDetection(
                 candidate: nil,
                 diagnostics: ["🤖 CORE ML REJECTED reason:request-failed"]
@@ -1634,9 +1764,10 @@ class MeasurementViewModel: ObservableObject {
             if let origin = originVisionPoint {
                 let dyUp = candidateRect.midY - origin.y
                 let dxAbs = abs(candidateRect.midX - origin.x)
-                // ボール原点の真上〜ターゲット方向の打ち出しコーン外（左側のゴルファー身体・クラブ軌道）を除外
+                // ボール原点の真上〜ターゲット方向の打ち出しコーン外（左側のゴルファー身体・フォローの手元）を除外
                 guard dyUp >= 0.055,
-                      dxAbs <= max(0.025, dyUp * 0.48) else {
+                      dyUp <= 0.46,
+                      dxAbs <= max(0.032, dyUp * 0.28) else {
                     continue
                 }
             }
@@ -1878,7 +2009,7 @@ class MeasurementViewModel: ObservableObject {
                 reader.add(trackOutput)
                 if !reader.startReading() { return }
                 
-                print("\n================== 動画解析開始 (orientation: \(videoOrientation.rawValue)) ==================")
+                AppLogger.debug("\n================== 動画解析開始 (orientation: \(videoOrientation.rawValue)) ==================")
                 var lastVisionTimestamp = CMTime.invalid
                 var burstGate = ImpactBurstGate()
                 var ballCoreMonitor = BallCoreMonitor()
@@ -1921,6 +2052,17 @@ class MeasurementViewModel: ObservableObject {
                             let isCoreVanishBurst =
                                 ballCoreMonitor.consecutiveMissingFrames > 0 &&
                                 ballCoreMonitor.consecutiveMissingFrames <= 12
+                            let activeThermalState = ProcessInfo.processInfo.thermalState
+                            let effectiveAnalysisInterval: CMTime = {
+                                switch activeThermalState {
+                                case .serious:
+                                    return CMTime(value: 1, timescale: 15)
+                                case .critical:
+                                    return CMTime(value: 1, timescale: 10)
+                                default:
+                                    return analysisFrameInterval
+                                }
+                            }()
                             if let presentationTime = currentPts,
                                isCoreVanishBurst ||
                                burstGate.isBurstActive(at: presentationTime) ||
@@ -1930,7 +2072,7 @@ class MeasurementViewModel: ObservableObject {
                                         presentationTime,
                                         lastVisionTimestamp
                                     ),
-                                    analysisFrameInterval
+                                    effectiveAnalysisInterval
                                 ) >= 0 {
                                 shouldProcessFrame = true
                                 lastVisionTimestamp = presentationTime
@@ -1954,7 +2096,7 @@ class MeasurementViewModel: ObservableObject {
                                         flightCandidateBox = nil
                                         pendingFlightCandidate = nil
                                         postVanishFlightSamples.removeAll()
-                                        print(
+                                        AppLogger.debug(
                                             "💥 BALL CORE VANISHED " +
                                             "time:\(CMTimeGetSeconds(presentationTime) - (firstTimestamp ?? CMTimeGetSeconds(presentationTime))) " +
                                             "coreDiff:\(eval.minCoreDiff) " +
@@ -2001,7 +2143,7 @@ class MeasurementViewModel: ObservableObject {
                                             as? VNDetectedObjectObservation
 
                                     } catch {
-                                        print(
+                                        AppLogger.debug(
                                             "❌ Vision tracking error: \(error)"
                                         )
 
@@ -2096,7 +2238,7 @@ class MeasurementViewModel: ObservableObject {
                                             CMTime(value: 1, timescale: 10)
                                         ) >= 0 {
                                         coreMLDetection.diagnostics.forEach {
-                                            print($0)
+                                            AppLogger.debug($0)
                                         }
                                         lastCoreMLDiagnosticTimestamp =
                                             presentationTime
@@ -2138,9 +2280,25 @@ class MeasurementViewModel: ObservableObject {
                                             x: candidate.box.midX,
                                             y: 1.0 - candidate.box.midY
                                         )
-                                        if let lastFlight = postVanishFlightSamples.last {
-                                            if lastFlight.point.y - candScreenPt.y >= 0.012 &&
-                                               abs(candScreenPt.x - lastFlight.point.x) <= 0.06 {
+                                        let dyUpFromOrigin = initialPoint.y - candScreenPt.y
+                                        let dxAbsFromOrigin = abs(candScreenPt.x - initialPoint.x)
+                                        let isWithinLaunchCorridor =
+                                            dyUpFromOrigin >= 0.055 &&
+                                            dyUpFromOrigin <= 0.46 &&
+                                            dxAbsFromOrigin <= max(0.035, dyUpFromOrigin * 0.28)
+
+                                        if isWithinLaunchCorridor {
+                                            if let lastFlight = postVanishFlightSamples.last {
+                                                if lastFlight.point.y - candScreenPt.y >= 0.012 &&
+                                                   abs(candScreenPt.x - lastFlight.point.x) <= 0.06 {
+                                                    postVanishFlightSamples.append(
+                                                        TimedTrackedPoint(
+                                                            point: candScreenPt,
+                                                            presentationTime: presentationTime
+                                                        )
+                                                    )
+                                                }
+                                            } else {
                                                 postVanishFlightSamples.append(
                                                     TimedTrackedPoint(
                                                         point: candScreenPt,
@@ -2148,13 +2306,6 @@ class MeasurementViewModel: ObservableObject {
                                                     )
                                                 )
                                             }
-                                        } else if (initialPoint.y - candScreenPt.y) >= 0.06 {
-                                            postVanishFlightSamples.append(
-                                                TimedTrackedPoint(
-                                                    point: candScreenPt,
-                                                    presentationTime: presentationTime
-                                                )
-                                            )
                                         }
                                     }
 
@@ -2213,7 +2364,7 @@ class MeasurementViewModel: ObservableObject {
                                         }
 
                                         #if DEBUG
-                                        print(
+                                        AppLogger.debug(
                                             "🔎 FLIGHT \(candidate.source) CONFIRMED " +
                                             "x:\(candidate.box.midX) " +
                                             "y:\(candidate.box.midY) " +
@@ -2229,7 +2380,7 @@ class MeasurementViewModel: ObservableObject {
                                         )
 
                                         #if DEBUG
-                                        print(
+                                        AppLogger.debug(
                                             "🔎 FLIGHT \(candidate.source) PENDING " +
                                             "x:\(candidate.box.midX) " +
                                             "y:\(candidate.box.midY) " +
@@ -2260,9 +2411,9 @@ class MeasurementViewModel: ObservableObject {
                                     isFlightSearchActive =
                                         isImpactBurstActive
                                     flightCandidateBox = nil
-                                    pendingFlightCandidate = nil
 
                                     if !isImpactBurstActive {
+                                        pendingFlightCandidate = nil
                                         consecutiveOriginChangedFrames = 0
                                         consecutiveUpwardMoveFrames = 0
                                         consecutiveFrozenAwayFrames = 0
@@ -2294,7 +2445,7 @@ class MeasurementViewModel: ObservableObject {
                     let relativeTime = currentSecs - (firstTimestamp ?? currentSecs)
                     
                     if debugFrameCount % 30 == 0 {
-                        print(
+                        AppLogger.debug(
                             """
                             🎞 FRAME CHECK
                             frame: \(debugFrameCount)
@@ -2314,7 +2465,7 @@ class MeasurementViewModel: ObservableObject {
                     guard phaseNow == .armed ||
                           phaseNow == .shotTracking else {
 
-                        print(
+                        AppLogger.debug(
                             """
                             🛑 VIDEO LOOP STOPPED BY PHASE
                             frame: \(debugFrameCount)
@@ -2333,7 +2484,7 @@ class MeasurementViewModel: ObservableObject {
                                 y: 1.0 - result.boundingBox.midY
                             )
 
-                            print(
+                            AppLogger.debug(
                                 """
                                 🔎 VISION RESULT
                                 frame: \(debugFrameCount)
@@ -2350,7 +2501,7 @@ class MeasurementViewModel: ObservableObject {
                                 """
                             )
                         } else {
-                            print(
+                            AppLogger.debug(
                                 """
                                 ⚠️ VISION RESULT NIL
                                 frame: \(debugFrameCount)
@@ -2371,7 +2522,7 @@ class MeasurementViewModel: ObservableObject {
                         let baseSecs = firstTimestamp ?? CMTimeGetSeconds(pts)
                         let resolvedShotTime = max(0.0, CMTimeGetSeconds(impactPts) - baseSecs)
 
-                        print(
+                        AppLogger.debug(
                             """
                             🚨 SHOT ROUTE: imported-flight-confirmed (\(flightPair.source))
                             time: \(relativeTime)
@@ -2431,7 +2582,7 @@ class MeasurementViewModel: ObservableObject {
                             let resolvedShotTime = max(0.0, CMTimeGetSeconds(impactPts) - baseSecs)
                             let capturedFlight = postVanishFlightSamples
 
-                            print(
+                            AppLogger.debug(
                                 """
                                 🚨 SHOT ROUTE: imported-ball-disappear
                                 time: \(relativeTime)
@@ -2451,7 +2602,8 @@ class MeasurementViewModel: ObservableObject {
                                     let dyUp = startPt.y - sample.point.y
                                     let dx = sample.point.x - startPt.x
                                     guard dyUp >= 0.05,
-                                          abs(dx) <= max(0.03, dyUp * 0.48) else {
+                                          dyUp <= 0.46,
+                                          abs(dx) <= max(0.035, dyUp * 0.32) else {
                                         return nil
                                     }
                                     return TimedTrackedPoint(
@@ -2572,7 +2724,7 @@ class MeasurementViewModel: ObservableObject {
                                     } ?? false
                                 
                                 if isTrackerFrozenAwayFromStart {
-                                    print(
+                                    AppLogger.debug(
                                         """
                                         ♻️ TRACKER RESET: frozen away from start
                                         time: \(relativeTime)
@@ -2612,7 +2764,7 @@ class MeasurementViewModel: ObservableObject {
                                 if hasStrongOriginChange ||
                                     consecutiveImpactDisappearFrames > 0 {
 
-                                    print(
+                                    AppLogger.debug(
                                         """
                                         💥 IMPACT DISAPPEAR CANDIDATE
                                         time: \(relativeTime)
@@ -2693,7 +2845,7 @@ class MeasurementViewModel: ObservableObject {
                                             )
                                     }
                                     
-                                    print(
+                                    AppLogger.debug(
                                         """
                                         🧪 ANOMALY CANDIDATE
                                         time: \(relativeTime)
@@ -2727,7 +2879,7 @@ class MeasurementViewModel: ObservableObject {
                                         !isSuspiciousStationary &&
                                         !isTrackerFrozenAwayFromStart {
                                         
-                                        print(
+                                        AppLogger.debug(
                                             """
                                             🚨 SHOT ROUTE: imported-anomaly
                                             time: \(relativeTime)
@@ -2816,7 +2968,7 @@ class MeasurementViewModel: ObservableObject {
                                         consecutiveUpwardMoveFrames >=
                                         requiredUpwardMoveFrames
                                         
-                                        print(
+                                        AppLogger.debug(
                                             """
                                             🧪 NORMAL CANDIDATE
                                             time: \(relativeTime)
@@ -2844,7 +2996,7 @@ class MeasurementViewModel: ObservableObject {
                                             isVerticalDominant &&
                                             !isTrackerFrozenAwayFromStart {
                                             
-                                            print(
+                                            AppLogger.debug(
                                                 """
                                                 🚨 SHOT ROUTE: imported-normal
                                                 originFrames: \(consecutiveOriginChangedFrames)
@@ -2985,7 +3137,7 @@ class MeasurementViewModel: ObservableObject {
                                             postImpactValidPointCount += 1
                                             didAppendPostImpactPoint = true
                                             
-                                            print(
+                                            AppLogger.debug(
                                                 "✅ インパクト後の有効点 " +
                                                 "\(postImpactValidPointCount)/" +
                                                 "\(requiredPostImpactValidPoints) " +
@@ -3007,7 +3159,7 @@ class MeasurementViewModel: ObservableObject {
                                         postImpactValidPointCount += 1
                                         didAppendPostImpactPoint = true
                                         
-                                        print(
+                                        AppLogger.debug(
                                             "✅ インパクト後の最初の有効点 " +
                                             "\(postImpactValidPointCount)/" +
                                             "\(requiredPostImpactValidPoints)"
@@ -3021,7 +3173,7 @@ class MeasurementViewModel: ObservableObject {
                                 } else {
                                     invalidTrackingFrames += 1
                                     
-                                    print(
+                                    AppLogger.debug(
                                         "⚠️ インパクト後の無効点 " +
                                         "\(invalidTrackingFrames)/" +
                                         "\(maxInvalidTrackingFrames) " +
@@ -3046,7 +3198,7 @@ class MeasurementViewModel: ObservableObject {
                                     reachedInvalidLimit ||
                                     hasEnoughMeasuredPoints {
                                     
-                                    print(
+                                    AppLogger.debug(
                                         "🏁 実測追跡を終了 " +
                                         "frames:\(trackingFrameCount) " +
                                         "validPoints:\(postImpactValidPointCount) " +
@@ -3238,7 +3390,7 @@ class MeasurementViewModel: ObservableObject {
                                     
                                     isSavedByRescue = true
                                     
-                                    print(
+                                    AppLogger.debug(
                                         """
                                         🚨 SHOT ROUTE: imported-rescue
                                         time: \(relativeTime)
@@ -3326,7 +3478,7 @@ class MeasurementViewModel: ObservableObject {
                             } else if phaseNow2 == .shotTracking {
                                 invalidTrackingFrames += 1
                                 
-                                print(
+                                AppLogger.debug(
                                     "⚠️ ショット後にVision結果なし " +
                                     "\(invalidTrackingFrames)/\(maxInvalidTrackingFrames)"
                                 )
@@ -3359,7 +3511,7 @@ class MeasurementViewModel: ObservableObject {
                     try? await Task.sleep(nanoseconds: 5_000_000)
                 }
                 
-                print(
+                AppLogger.debug(
                     """
                     🏁 VIDEO LOOP ENDED
                     readerStatus: \(reader.status.rawValue)
@@ -3449,8 +3601,40 @@ class MeasurementViewModel: ObservableObject {
             }
         }
         camera.onCameraUnavailable = { [weak self] message in
-            self?.hintText = message
-            self?.phase = .idle
+            DispatchQueue.main.async {
+                self?.hintText = message
+                self?.phase = .idle
+            }
+        }
+        camera.onPermissionDenied = { [weak self] kind, message in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.refreshPermissionStatuses()
+                self.activePermissionPrompt = PermissionPrompt(kind: kind, message: message)
+            }
+        }
+        camera.onThermalStateChanged = { [weak self] state in
+            DispatchQueue.main.async {
+                self?.thermalState = state
+            }
+        }
+        camera.onSessionInterruptionChanged = { [weak self] interrupted, message in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isSessionInterrupted = interrupted
+                guard !self.isVideoMode else { return }
+                if interrupted {
+                    self.isRecording = false
+                    self.armedRecordingURL = nil
+                    self.debugBoundingBoxNormalized = nil
+                    if self.phase != .idle {
+                        self.phase = .idle
+                    }
+                    self.hintText = message ?? "システムの割り込みによりカメラを一時停止しました"
+                } else if self.phase == .idle {
+                    self.hintText = "ボールをタップ、またはAuto Modeを開始"
+                }
+            }
         }
         camera.onTrackedPoint = { [weak self] point, presentationTime in
             guard let self else {
@@ -3461,7 +3645,7 @@ class MeasurementViewModel: ObservableObject {
                 // インポート動画の追跡点はrunVideoAnalysisLoopで管理するため、
                 // CameraManagerから届くライブカメラ用の追跡点は無視する
                 guard !self.isVideoMode else {
-                    print(
+                    AppLogger.debug(
                         "⚠️ CameraManager.onTrackedPoint ignored in video mode"
                     )
                     return
@@ -3521,13 +3705,13 @@ class MeasurementViewModel: ObservableObject {
                 }
 
                 guard !self.isVideoMode else {
-                    print(
+                    AppLogger.debug(
                         "⚠️ CameraManager.onShotBegan ignored in video mode"
                     )
                     return
                 }
 
-                print(
+                AppLogger.debug(
                     "🚨 SHOT ROUTE: CameraManager.onShotBegan"
                 )
 
@@ -3545,7 +3729,7 @@ class MeasurementViewModel: ObservableObject {
 
             DispatchQueue.main.async {
                 guard !self.isVideoMode else {
-                    print(
+                    AppLogger.debug(
                         "⚠️ CameraManager.onShotEnded ignored in video mode"
                     )
                     return
@@ -3553,6 +3737,7 @@ class MeasurementViewModel: ObservableObject {
 
                 self.armedRecordingURL = nil
                 self.runBallisticSimulation()
+                self.onShotCompleted?()
                 let savedPoints = self.tracerPointsNormalized
                 let shouldContinue = self.isContinuousAutoMode
                 if shouldContinue {
@@ -3584,7 +3769,7 @@ class MeasurementViewModel: ObservableObject {
                 // インポート動画の追跡はrunVideoAnalysisLoopで管理するため、
                 // CameraManagerからの追跡喪失通知は無視する
                 guard !self.isVideoMode else {
-                    print(
+                    AppLogger.debug(
                         "⚠️ CameraManager.onTrackingLost ignored in video mode"
                     )
                     return
@@ -3594,6 +3779,7 @@ class MeasurementViewModel: ObservableObject {
                 if self.phase == .shotTracking {
                     self.armedRecordingURL = nil
                     self.runBallisticSimulation()
+                    self.onShotCompleted?()
                     let savedPoints = self.tracerPointsNormalized
                     let shouldContinue = self.isContinuousAutoMode
                     if shouldContinue {
@@ -3628,7 +3814,7 @@ class MeasurementViewModel: ObservableObject {
         }
     }
 
-    private func runBallisticSimulation() {
+    func runBallisticSimulation() {
         guard let startPt =
                 lockedBallCenter ??
                 tracerPointsNormalized.first else {
@@ -3641,21 +3827,7 @@ class MeasurementViewModel: ObservableObject {
             rawSamples.count == rawPoints.count &&
             rawSamples.count >= 2
 
-        // startPt以外に最低1点あれば予測できるようにする
-        guard rawPoints.count >= 2 else {
-            tracerPointsNormalized = [
-                startPt,
-                CGPoint(
-                    x: startPt.x,
-                    y: startPt.y - 0.02
-                )
-            ]
-
-            metrics = ShotMetrics()
-            return
-        }
-
-        // 有効な実測点だけを抽出する
+        // 有効な実測点だけを抽出する（30fps動画のインパクト直後の大ジャンプ上昇ステップも許容）
         var measuredPoints: [CGPoint] = []
         var measuredPresentationTimes: [CMTime] = []
 
@@ -3670,9 +3842,17 @@ class MeasurementViewModel: ObservableObject {
                     clampedPoint.x - last.x,
                     clampedPoint.y - last.y
                 )
+                let dyUp = last.y - clampedPoint.y
+                let dxAbs = abs(clampedPoint.x - last.x)
+                let isValidRisingLaunchStep =
+                    dyUp > 0.0015 &&
+                    dxAbs <= max(0.09, dyUp * 0.65)
+                let maxAllowedStep: CGFloat = isValidRisingLaunchStep
+                    ? 0.68
+                    : (isVideoMode ? 0.25 : 0.14)
 
                 if distance >= 0.0015 &&
-                    distance <= 0.12 {
+                    distance <= maxAllowedStep {
 
                     measuredPoints.append(clampedPoint)
                     if hasPresentationTimes {
@@ -3691,8 +3871,18 @@ class MeasurementViewModel: ObservableObject {
             }
         }
 
-        guard measuredPoints.count >= 2 else {
-            return
+        // ショット確定後に実測点が1点しか残らなかった場合でも、早期リターンせずクラブ別フォールバック初速で必ず3D上昇＋落下弾道と数値を生成する
+        if measuredPoints.count < 2 {
+            let origin = measuredPoints.first ?? CGPoint(
+                x: min(max(startPt.x, 0.0), 1.0),
+                y: min(max(startPt.y, 0.0), 1.0)
+            )
+            let syntheticSecond = CGPoint(
+                x: origin.x,
+                y: max(0.05, origin.y - 0.055)
+            )
+            measuredPoints = [origin, syntheticSecond]
+            measuredPresentationTimes.removeAll()
         }
 
         let fallbackFPS = Double(
@@ -3741,6 +3931,25 @@ class MeasurementViewModel: ObservableObject {
             allPoints: simResult.trajectoryPoints,
             hangTime: simResult.hangTimeSeconds
         )
+    }
+
+    func simulatePostImpactTrackingForTesting(
+        startPoint: CGPoint,
+        samples: [(point: CGPoint, timeSeconds: Double)],
+        isVideoMode: Bool,
+        club: String
+    ) {
+        self.isVideoMode = isVideoMode
+        self.selectedClub = club
+        self.lockedBallCenter = startPoint
+        self.tracerPointsNormalized = samples.map(\.point)
+        self.liveTrackedSamples = samples.map {
+            TimedTrackedPoint(
+                point: $0.point,
+                presentationTime: CMTime(seconds: $0.timeSeconds, preferredTimescale: 600)
+            )
+        }
+        runBallisticSimulation()
     }
 
     func handleCameraVideoSaveFailure(
@@ -3873,10 +4082,12 @@ extension MeasurementViewModel {
                 
                 let apexIndex = TaperedTracerRibbon.apexIndex(in: compDataPoints)
                 let assetDurationSeconds = max(0.5, CMTimeGetSeconds(timeRange.duration))
-                let availableFlightWindow = max(1.1, assetDurationSeconds - adjustedShotTime - 0.25)
+                let remainingAfterShot = max(0.6, assetDurationSeconds - adjustedShotTime)
+                let endHoldBuffer = min(0.65, max(0.20, remainingAfterShot * 0.22))
+                let availableFlightWindow = max(0.55, remainingAfterShot - endHoldBuffer)
                 let animDuration = min(targetHangTime, availableFlightWindow)
                 var climbDuration = animDuration * 0.36
-                var dropBubbleFraction = 0.85
+                var dropBubbleFraction = 0.78
 
                 if compDataPoints.count > 1 {
                     let ribbonBuild = TaperedTracerRibbon.buildCoreAnimationLayers(
@@ -3893,6 +4104,16 @@ extension MeasurementViewModel {
                 let apexPointNorm = compDataPoints.indices.contains(apexIndex) ? compDataPoints[apexIndex] : CGPoint(x: 0.5, y: 0.4); let lastPointNorm = compDataPoints.last ?? CGPoint(x: 0.6, y: 0.6)
                 let apexX = apexPointNorm.x * renderSize.width; let apexY = (1.0 - apexPointNorm.y) * renderSize.height
                 let carryX = lastPointNorm.x * renderSize.width; let carryY = (1.0 - lastPointNorm.y) * renderSize.height; let isTooClose = hypot(apexX - carryX, apexY - carryY) < (renderSize.width * 0.15)
+                let clampCenter = { (center: CGPoint, size: CGSize) -> CGPoint in
+                    let minX = size.width / 2.0 + 16.0
+                    let maxX = max(minX, renderSize.width - size.width / 2.0 - 16.0)
+                    let minY = size.height / 2.0 + 16.0
+                    let maxY = max(minY, renderSize.height - size.height / 2.0 - 16.0)
+                    return CGPoint(
+                        x: min(max(center.x, minX), maxX),
+                        y: min(max(center.y, minY), maxY)
+                    )
+                }
                 
                 if includeMetricsOverlay && carry > 0 {
                     let bubble = self.createStyledBubbleLayer(
@@ -3902,11 +4123,10 @@ extension MeasurementViewModel {
                     )
                     let finalX = isTooClose ? (apexX - bubble.bounds.width - 20) : (apexX - bubble.bounds.width - 15)
                     let finalY = isTooClose ? (apexY + 50) : (apexY + 20)
-                    var bubbleY = finalY + bubble.bounds.height / 2
-                    if bubbleY > renderSize.height - (bubble.bounds.height / 2) - 10 {
-                        bubbleY = renderSize.height - (bubble.bounds.height / 2) - 10
-                    }
-                    bubble.position = CGPoint(x: finalX + bubble.bounds.width / 2, y: bubbleY)
+                    bubble.position = clampCenter(
+                        CGPoint(x: finalX + bubble.bounds.width / 2, y: finalY + bubble.bounds.height / 2),
+                        bubble.bounds.size
+                    )
                     self.addAnimationToLayer(bubble, beginTime: adjustedShotTime + climbDuration)
                     overlayLayer.addSublayer(bubble)
 
@@ -3916,9 +4136,12 @@ extension MeasurementViewModel {
                         renderSize: renderSize
                     )
                     let firstPt = compDataPoints.first ?? CGPoint(x: 0.5, y: 0.8)
-                    speedBubble.position = CGPoint(
-                        x: firstPt.x * renderSize.width + 15 + speedBubble.bounds.width / 2,
-                        y: (1.0 - firstPt.y) * renderSize.height - 30 + speedBubble.bounds.height / 2
+                    speedBubble.position = clampCenter(
+                        CGPoint(
+                            x: firstPt.x * renderSize.width + 15 + speedBubble.bounds.width / 2,
+                            y: (1.0 - firstPt.y) * renderSize.height - 30 + speedBubble.bounds.height / 2
+                        ),
+                        speedBubble.bounds.size
                     )
                     self.addAnimationToLayer(speedBubble, beginTime: adjustedShotTime + 0.08)
                     overlayLayer.addSublayer(speedBubble)
@@ -3930,9 +4153,12 @@ extension MeasurementViewModel {
                     )
                     let carryFinalX = isTooClose ? (carryX + 15) : (carryX - carryBubble.bounds.width * 0.5)
                     let carryFinalY = isTooClose ? (carryY - carryBubble.bounds.height * 0.5) : (carryY + 30)
-                    carryBubble.position = CGPoint(
-                        x: carryFinalX + carryBubble.bounds.width / 2,
-                        y: carryFinalY + carryBubble.bounds.height / 2
+                    carryBubble.position = clampCenter(
+                        CGPoint(
+                            x: carryFinalX + carryBubble.bounds.width / 2,
+                            y: carryFinalY + carryBubble.bounds.height / 2
+                        ),
+                        carryBubble.bounds.size
                     )
                     self.addAnimationToLayer(carryBubble, beginTime: adjustedShotTime + (animDuration * dropBubbleFraction))
                     overlayLayer.addSublayer(carryBubble)
@@ -4046,7 +4272,19 @@ extension MeasurementViewModel {
         url: URL,
         completion: ((Bool, String?) -> Void)? = nil
     ) {
-        photoLibrarySaver(url) { saved, failureMessage in
+        photoLibrarySaver(url) { [weak self] saved, failureMessage in
+            if !saved {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.refreshPermissionStatuses()
+                    if self.isPhotoAddPermissionDenied || (failureMessage?.contains("権限") == true) {
+                        self.activePermissionPrompt = PermissionPrompt(
+                            kind: .photoLibraryAdd,
+                            message: "写真ライブラリへの保存が許可されていません。「設定を開く」から写真の追加を許可してください（動画はアプリ内に退避されています）。"
+                        )
+                    }
+                }
+            }
             completion?(saved, failureMessage)
         }
     }

@@ -1,0 +1,100 @@
+{
+  "appPolicies" : {
+    "eula" : "",
+    "policies" : [
+      {
+        "locale" : "ja",
+        "policyText" : "",
+        "policyURL" : "https://example.com/shottracer/privacy"
+      }
+    ]
+  },
+  "identifier" : "F8A1C7E0",
+  "nonRenewingSubscriptions" : [
+
+  ],
+  "products" : [
+    {
+      "displayPrice" : "1500",
+      "familyShareable" : true,
+      "internalID" : "B701A001",
+      "localizations" : [
+        {
+          "description" : "1日の弾道計測回数が無制限になり、4K / 60fps 高精細撮影モードが解放されます（買い切り）。",
+          "displayName" : "ShotTracer Pro（買い切り）",
+          "locale" : "ja"
+        },
+        {
+          "description" : "Unlock unlimited daily shot measurements and 4K / 60fps high-definition capture (one-time purchase).",
+          "displayName" : "ShotTracer Pro",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.qwe8881.ShotTracerMVP.pro",
+      "referenceName" : "ShotTracer Pro Unlock",
+      "type" : "NonConsumable"
+    }
+  ],
+  "settings" : {
+    "_applicationInternalID" : "6700000001",
+    "_developerTeamID" : "5GM7CHKBA6",
+    "_failTransactionsEnabled" : false,
+    "_lastSynchronizedDate" : 785941200,
+    "_locale" : "ja",
+    "_storefront" : "JPN",
+    "_storeKitErrors" : [
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Load Products"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Purchase"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Verification"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "App Store Sync"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Subscription Status"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "App Transaction"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Manage Subscriptions Sheet"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Refund Request Sheet"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Offer Code Redeem Sheet"
+      }
+    ]
+  },
+  "subscriptionGroups" : [
+
+  ],
+  "version" : {
+    "major" : 4,
+    "minor" : 0
+  }
+}

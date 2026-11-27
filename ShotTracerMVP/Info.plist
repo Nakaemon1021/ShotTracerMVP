@@ -2,15 +2,30 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>NSCameraUsageDescription</key>
-	<string>ゴルフボールの弾道を計測するためにカメラを使用します。</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>ショットのインパクト音を検出して弾道計測の精度を高めるためにマイクを使用します。</string>
-	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>スイング動画を自動保存するために使用します</string>
-	<key>UIFileSharingEnabled</key>
-	<true/>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>ゴルフスイングと打球をリアルタイムで撮影・追跡し、弾道トレーサーを描画・録画するためにカメラを使用します。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>クラブのインパクト音を検出してショット開始判定の精度を高めるため、およびスイング動画の音声録音のためにマイクを使用します（未許可でも映像のみで計測できます）。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>弾道トレーサーを合成したスイング動画を写真ライブラリ（カメラロール）に保存するために使用します。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>スイング動画の読み込み解析、および弾道トレーサー合成後の動画保存のために写真ライブラリを使用します。</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>UIRequiredDeviceCapabilities</key>
+	<array>
+		<string>arm64</string>
+		<string>video-camera</string>
+	</array>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
 </dict>
 </plist>

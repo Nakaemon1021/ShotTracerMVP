@@ -372,7 +372,7 @@ nonisolated enum TaperedTracerRibbon {
             }
         }
 
-        return (container, climbDuration, 0.85)
+        return (container, climbDuration, 0.78)
     }
 
     private static func unitVector(from a: CGPoint, to b: CGPoint) -> CGPoint {

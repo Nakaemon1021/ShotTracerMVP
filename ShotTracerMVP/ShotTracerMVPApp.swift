@@ -9,9 +9,12 @@ import SwiftUI
 
 @main
 struct ShotTracerMVPApp: App {
+    @StateObject private var entitlementManager = EntitlementManager()
+
     var body: some Scene {
         WindowGroup {
             MeasurementScreen()
+                .environmentObject(entitlementManager)
         }
     }
 }

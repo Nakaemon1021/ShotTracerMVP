@@ -577,4 +577,277 @@ struct ShotTracerMVPTests {
         }
     }
 
+    @Test func largeStep30FPSPostImpactProducesFullDescentAndMetrics() {
+        // 30fps動画の7.70秒インパクトで 1〜2フレーム後に大きく上昇した実測サンプル（ステップ距離 0.27〜0.52 > 0.12）
+        let vm = MeasurementViewModel()
+        let startPt = CGPoint(x: 0.6438, y: 0.8600)
+        let risingPt1 = CGPoint(x: 0.6414, y: 0.5909)
+        let risingPt2 = CGPoint(x: 0.6414, y: 0.5544)
+
+        vm.simulatePostImpactTrackingForTesting(
+            startPoint: startPt,
+            samples: [
+                (point: startPt, timeSeconds: 7.691),
+                (point: risingPt1, timeSeconds: 7.741),
+                (point: risingPt2, timeSeconds: 7.774)
+            ],
+            isVideoMode: true,
+            club: "7I"
+        )
+        defer { vm.finishTracerRevealImmediately() }
+
+        // 早期リターンせず、上昇→頂点（APEX）→フェアウェイへの落下トレースが生成されていること
+        let pts = vm.tracerPointsNormalized
+        #expect(pts.count > 40)
+        let apexIdx = TaperedTracerRibbon.apexIndex(in: pts)
+        #expect(apexIdx > 0 && apexIdx < pts.count - 5)
+        let apexY = pts[apexIdx].y
+        let landingY = pts.last!.y
+        #expect(apexY < risingPt2.y)
+        #expect(landingY > apexY + 0.12)
+
+        // 初速・打ち出し角・最高到達点・飛距離のすべてが算出されていること
+        #expect(vm.metrics.ballSpeedMS > 20.0)
+        #expect(vm.metrics.launchDeg > 5.0)
+        #expect(vm.metrics.apexFeet > 15.0)
+        #expect(vm.metrics.carryYards > 50.0)
+
+        // 距離 0.52 の2点のみ（7.70秒動画の前回ルートと同座標）でも落下弾道と数値が欠落しないこと
+        let vmLargeJump = MeasurementViewModel()
+        let farRisingPt = CGPoint(x: 0.6144, y: 0.3386)
+        vmLargeJump.simulatePostImpactTrackingForTesting(
+            startPoint: startPt,
+            samples: [
+                (point: startPt, timeSeconds: 7.691),
+                (point: farRisingPt, timeSeconds: 7.724)
+            ],
+            isVideoMode: true,
+            club: "7I"
+        )
+        defer { vmLargeJump.finishTracerRevealImmediately() }
+
+        let jumpPts = vmLargeJump.tracerPointsNormalized
+        let jumpApexIdx = TaperedTracerRibbon.apexIndex(in: jumpPts)
+        #expect(jumpPts.count > 40)
+        #expect(jumpPts.last!.y > jumpPts[jumpApexIdx].y + 0.12)
+        #expect(vmLargeJump.metrics.ballSpeedMS > 20.0)
+        #expect(vmLargeJump.metrics.apexFeet > 15.0)
+        #expect(vmLargeJump.metrics.carryYards > 50.0)
+    }
+
+    @Test func entitlementManagerEnforcesFreeDailyLimitAndResetsNextDay() {
+        let suiteName = "test.entitlement.quota.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 9 * 3600)!
+        var simulatedNow = cal.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 10, minute: 0))!
+
+        let mockClient = MockStoreKitClient()
+        let manager = EntitlementManager(
+            freeDailyLimit: 5,
+            userDefaults: defaults,
+            storeClient: mockClient,
+            calendar: cal,
+            nowProvider: { simulatedNow },
+            autoStartTasks: false
+        )
+
+        #expect(manager.isProUnlocked == false)
+        #expect(manager.remainingFreeShotsToday == 5)
+        #expect(manager.canStartMeasurement == true)
+
+        // 1日5回までは計測成功・残り回数が単調減少する
+        for expectedRemaining in (0...4).reversed() {
+            #expect(manager.canStartMeasurement == true)
+            #expect(manager.recordCompletedMeasurement() == true)
+            #expect(manager.remainingFreeShotsToday == expectedRemaining)
+        }
+
+        // 6回目は無料枠上限によりブロックされる
+        #expect(manager.canStartMeasurement == false)
+        #expect(manager.recordCompletedMeasurement() == false)
+
+        // MeasurementViewModel の canBeginMeasurementGate と連携してロックを阻止できること
+        let vm = MeasurementViewModel()
+        var didTriggerPaywall = false
+        vm.canBeginMeasurementGate = {
+            if manager.canStartMeasurement {
+                return true
+            } else {
+                didTriggerPaywall = true
+                return false
+            }
+        }
+        vm.armTracking(atPixelPoint: CGPoint(x: 200, y: 180), in: CGSize(width: 400, height: 225))
+        #expect(didTriggerPaywall == true)
+        #expect(vm.phase == .idle)
+
+        // 翌日に進むと無料枠が5回にリセットされること
+        simulatedNow = cal.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 8, minute: 30))!
+        manager.refreshDailyQuotaIfNeeded()
+        #expect(manager.remainingFreeShotsToday == 5)
+        #expect(manager.canStartMeasurement == true)
+    }
+
+    @Test func entitlementManagerPurchaseVerificationAndRestore() async {
+        let suiteName = "test.entitlement.storekit.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let mockClient = MockStoreKitClient()
+        mockClient.productsToReturn = [
+            StoreProductSummary(
+                id: EntitlementManager.proProductID,
+                displayName: "ShotTracer Pro",
+                description: "無制限計測・4K対応",
+                displayPrice: "¥1,500"
+            )
+        ]
+
+        let manager = EntitlementManager(
+            freeDailyLimit: 5,
+            userDefaults: defaults,
+            storeClient: mockClient,
+            autoStartTasks: false
+        )
+
+        await manager.refreshProducts()
+        #expect(manager.proProduct?.displayPrice == "¥1,500")
+        #expect(manager.isProUnlocked == false)
+        #expect(manager.canUse4KCapture == false)
+
+        // 1. 署名検証失敗（unverified）トランザクションでは Pro が解除されないこと
+        mockClient.nextPurchaseOutcome = .failedVerification("購入情報の署名検証に失敗しました。")
+        let failedPurchase = await manager.purchasePro()
+        #expect(failedPurchase == false)
+        #expect(manager.isProUnlocked == false)
+        #expect(manager.canUse4KCapture == false)
+
+        // 2. 署名検証済み（verified）購入で Pro と 4K が解放され、5回を超えても無制限計測できること
+        mockClient.nextPurchaseOutcome = .purchased
+        mockClient.entitlementToReturn = VerifiedEntitlementState(
+            hasActiveProEntitlement: true,
+            hasUnverifiedEntitlement: false
+        )
+        let verifiedPurchase = await manager.purchasePro()
+        #expect(verifiedPurchase == true)
+        #expect(manager.isProUnlocked == true)
+        #expect(manager.canUse4KCapture == true)
+        for _ in 0..<8 {
+            #expect(manager.canStartMeasurement == true)
+            #expect(manager.recordCompletedMeasurement() == true)
+        }
+
+        // 3. 新規端末・再インストール想定の別インスタンスで Restore Purchases が成功すること
+        let restoreSuite = "test.entitlement.restore.\(UUID().uuidString)"
+        let restoreDefaults = UserDefaults(suiteName: restoreSuite)!
+        defer { restoreDefaults.removePersistentDomain(forName: restoreSuite) }
+
+        let restoredManager = EntitlementManager(
+            freeDailyLimit: 5,
+            userDefaults: restoreDefaults,
+            storeClient: mockClient,
+            autoStartTasks: false
+        )
+        #expect(restoredManager.isProUnlocked == false)
+        let didRestore = await restoredManager.restorePurchases()
+        #expect(didRestore == true)
+        #expect(restoredManager.isProUnlocked == true)
+        #expect(restoredManager.canUse4KCapture == true)
+
+        // 4. 権利がない状態での復元は false を返し Pro が無効のままであること
+        mockClient.entitlementToReturn = VerifiedEntitlementState(
+            hasActiveProEntitlement: false,
+            hasUnverifiedEntitlement: false
+        )
+        let emptyRestore = await restoredManager.restorePurchases()
+        #expect(emptyRestore == false)
+        #expect(restoredManager.isProUnlocked == false)
+    }
+
+    @Test func cameraFormatSelectionDefaultsTo1080p60AndStepsDownWhenHot() {
+        let candidates: [CameraManager.FormatCandidate] = [
+            .init(width: 1920, height: 1080, minFPS: 1, maxFPS: 30, isBinned: false),
+            .init(width: 1920, height: 1080, minFPS: 1, maxFPS: 60, isBinned: true),
+            .init(width: 3840, height: 2160, minFPS: 1, maxFPS: 60, isBinned: false)
+        ]
+
+        // B3: 標準は 4K 候補が存在しても 1080p / 60fps（binned優先）を選択する
+        let standard = CameraManager.selectPreferredFormatIndex(
+            candidates: candidates,
+            preset: .hd1080p60,
+            thermalState: .nominal
+        )
+        #expect(standard?.index == 1)
+        #expect(standard?.targetFPS == 60.0)
+
+        // B3: Pro で 4K 選択時（平常温度）は 3840x2160 / 60fps を選択する
+        let uhd = CameraManager.selectPreferredFormatIndex(
+            candidates: candidates,
+            preset: .uhd4k60,
+            thermalState: .nominal
+        )
+        #expect(uhd?.index == 2)
+        #expect(uhd?.targetFPS == 60.0)
+
+        // B4: .serious / .critical 時は 4K 設定中でも自動で 1080p / 30fps へ落として発熱を抑える
+        let serious = CameraManager.selectPreferredFormatIndex(
+            candidates: candidates,
+            preset: .uhd4k60,
+            thermalState: .serious
+        )
+        #expect(serious != nil)
+        if let serious {
+            #expect(candidates[serious.index].width == 1920)
+            #expect(serious.targetFPS == 30.0)
+        }
+    }
+
+    @Test func sharedCoreMLDetectorLoadsSingleModelInstance() {
+        let first = GolfBallDetectorService.shared.sharedVisionModel()
+        let second = GolfBallDetectorService.shared.sharedVisionModel()
+        #expect(first != nil)
+        #expect(first === second)
+
+        let reqA = GolfBallDetectorService.shared.makeReusableRequest()
+        let reqB = GolfBallDetectorService.shared.makeReusableRequest()
+        #expect(reqA != nil)
+        #expect(reqB != nil)
+        #expect(reqA !== reqB)
+    }
+
+}
+
+private final class MockStoreKitClient: StoreKitClientProtocol, @unchecked Sendable {
+    var productsToReturn: [StoreProductSummary] = []
+    var nextPurchaseOutcome: StorePurchaseOutcome = .userCancelled
+    var entitlementToReturn = VerifiedEntitlementState(
+        hasActiveProEntitlement: false,
+        hasUnverifiedEntitlement: false
+    )
+
+    func fetchProducts(ids: [String]) async throws -> [StoreProductSummary] {
+        productsToReturn.filter { ids.contains($0.id) }
+    }
+
+    func purchase(productID: String) async throws -> StorePurchaseOutcome {
+        nextPurchaseOutcome
+    }
+
+    func currentProEntitlement(productID: String) async -> VerifiedEntitlementState {
+        entitlementToReturn
+    }
+
+    func syncAndRestore(productID: String) async throws -> VerifiedEntitlementState {
+        entitlementToReturn
+    }
+
+    func observeTransactionUpdates(
+        productID: String,
+        onEntitlementChanged: @escaping @Sendable (VerifiedEntitlementState) async -> Void
+    ) -> Task<Void, Never> {
+        Task {}
+    }
 }
