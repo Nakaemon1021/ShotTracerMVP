@@ -7,10 +7,16 @@ build/
 *.xcuserstate
 *.xcscmblueprint
 
-# User-specific Xcode files
+# User-specific Xcode files (keep xcshareddata/ shared schemes tracked)
 xcuserdata/
 *.xcuserdatad
 *.xccheckout
+!*.xcodeproj/xcshareddata/
+!*.xcodeproj/xcshareddata/xcschemes/
+!*.xcodeproj/xcshareddata/xcschemes/*.xcscheme
+
+# Test regression CSV outputs
+video_regression_results.csv
 
 # Swift Package Manager
 .swiftpm/

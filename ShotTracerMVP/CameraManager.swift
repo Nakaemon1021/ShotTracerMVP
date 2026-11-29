@@ -167,6 +167,7 @@ final class CameraManager: NSObject {
 
     private struct CompositeData {
         let points: [CGPoint]
+        let previewBoundsSize: CGSize
         let delay: Double
         let duration: Double
         let hangTime: Double
@@ -177,6 +178,9 @@ final class CameraManager: NSObject {
         let includeMetricsOverlay: Bool
     }
     private var pendingComposites: [URL: CompositeData] = [:]
+    private let previewGeometryLock = NSLock()
+    private var cachedPreviewBoundsSize: CGSize = .zero
+    private var cachedPreviewRotationAngle: CGFloat? = nil
     private var recordingState = RecordingCoordinatorState()
     private var lockGeneration: UInt64 = 0
     private var pendingLockedVisionBox: CGRect?
@@ -346,6 +350,16 @@ final class CameraManager: NSObject {
     func setPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
         self.previewLayer = layer
         refreshAutoScanGeometryOnMain()
+    }
+
+    func notifyPreviewLayoutChanged() {
+        if Thread.isMainThread {
+            refreshAutoScanGeometryOnMain()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshAutoScanGeometryOnMain()
+            }
+        }
     }
 
     func setCaptureQualityPreset(_ preset: CaptureQualityPreset) {
@@ -690,6 +704,17 @@ final class CameraManager: NSObject {
         hangTime: Double = 4.5,
         includeMetricsOverlay: Bool = true
     ) {
+        let capturedPreviewSize: CGSize = {
+            if Thread.isMainThread,
+               let bounds = previewLayer?.bounds,
+               bounds.width > 0 && bounds.height > 0 {
+                return bounds.size
+            }
+            previewGeometryLock.lock()
+            defer { previewGeometryLock.unlock() }
+            return cachedPreviewBoundsSize
+        }()
+
         visionQueue.async { [weak self] in
             guard let self, self.phase != .idle else { return }
             let targetURL = self.currentArmedRecordingURL
@@ -704,6 +729,7 @@ final class CameraManager: NSObject {
             let sEnd = self.shotEndTime ?? CACurrentMediaTime()
             let compData = CompositeData(
                 points: points,
+                previewBoundsSize: capturedPreviewSize,
                 delay: max(0, sStart - rStart),
                 duration: max(0.1, sEnd - sStart),
                 hangTime: max(2.2, min(6.2, hangTime)),
@@ -747,11 +773,58 @@ final class CameraManager: NSObject {
     }
 
     private func getCurrentVideoRotationAngle() -> CGFloat {
+        previewGeometryLock.lock()
+        let cachedAngle = cachedPreviewRotationAngle
+        let cachedBounds = cachedPreviewBoundsSize
+        previewGeometryLock.unlock()
+
+        if let angle = cachedAngle,
+           [0, 90, 180, 270].contains(Int(angle.rounded())) {
+            return CGFloat(Int(angle.rounded()))
+        }
         switch UIDevice.current.orientation {
         case .landscapeLeft: return 0
         case .landscapeRight: return 180
         case .portraitUpsideDown: return 270
-        default: return 90
+        case .portrait: return 90
+        default:
+            if cachedBounds.width > 0 && cachedBounds.height > 0 {
+                return cachedBounds.height >= cachedBounds.width ? 90 : 0
+            }
+            return 90
+        }
+    }
+
+    nonisolated static func videoNormalizedPoints(
+        fromViewNormalizedPoints points: [CGPoint],
+        previewBoundsSize: CGSize,
+        renderSize: CGSize
+    ) -> [CGPoint] {
+        guard previewBoundsSize.width > 0,
+              previewBoundsSize.height > 0,
+              renderSize.width > 0,
+              renderSize.height > 0 else {
+            return points
+        }
+
+        let scale = max(
+            previewBoundsSize.width / renderSize.width,
+            previewBoundsSize.height / renderSize.height
+        )
+        let displayedWidth = renderSize.width * scale
+        let displayedHeight = renderSize.height * scale
+        let cropX = max(0.0, (displayedWidth - previewBoundsSize.width) * 0.5)
+        let cropY = max(0.0, (displayedHeight - previewBoundsSize.height) * 0.5)
+
+        return points.map { pt in
+            let viewX = pt.x * previewBoundsSize.width
+            let viewY = pt.y * previewBoundsSize.height
+            let videoX = (viewX + cropX) / displayedWidth
+            let videoY = (viewY + cropY) / displayedHeight
+            return CGPoint(
+                x: min(max(videoX, -0.15), 1.15),
+                y: min(max(videoY, -0.15), 1.15)
+            )
         }
     }
 
@@ -904,7 +977,7 @@ final class CameraManager: NSObject {
             ).intersection(unitBounds)
         }
 
-        let side = layer.bounds.width * 0.16
+        let side = max(layer.bounds.width * 0.16, min(layer.bounds.width, layer.bounds.height) * 0.22)
         let centerPixel = CGPoint(
             x: viewPoint.x * layer.bounds.width,
             y: viewPoint.y * layer.bounds.height
@@ -933,6 +1006,23 @@ final class CameraManager: NSObject {
     }
 
     private func refreshAutoScanGeometryOnMain() {
+        let boundsSize = previewLayer?.bounds.size ?? .zero
+        let previewAngle: CGFloat? = {
+            guard let connection = previewLayer?.connection else { return nil }
+            if #available(iOS 17.0, *) {
+                return connection.videoRotationAngle
+            }
+            return nil
+        }()
+        previewGeometryLock.lock()
+        if boundsSize.width > 0 && boundsSize.height > 0 {
+            cachedPreviewBoundsSize = boundsSize
+        }
+        if let previewAngle {
+            cachedPreviewRotationAngle = previewAngle
+        }
+        previewGeometryLock.unlock()
+
         let uprightOrientation = Self.uprightCGImageOrientation(for: previewLayer)
         let updatedScanBox = autoSearchNormalizedViewPoint.map {
             computeAutoScanSensorBox(for: $0, layer: previewLayer)
@@ -1908,7 +1998,19 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
                     return
                 }
                 let size = try await videoTrack.load(.naturalSize); let transform = try await videoTrack.load(.preferredTransform); let timeRange = try await videoTrack.load(.timeRange)
-                let renderSize = CGSize(width: abs(size.width * transform.a + size.height * transform.c), height: abs(size.width * transform.b + size.height * transform.d))
+                let transformedRect = CGRect(origin: .zero, size: size).applying(transform)
+                let renderSize = CGSize(width: abs(transformedRect.width), height: abs(transformedRect.height))
+                let normalizedTransform = transform.concatenating(
+                    CGAffineTransform(
+                        translationX: -transformedRect.minX,
+                        y: -transformedRect.minY
+                    )
+                )
+                let mappedPoints = Self.videoNormalizedPoints(
+                    fromViewNormalizedPoints: compData.points,
+                    previewBoundsSize: compData.previewBoundsSize,
+                    renderSize: renderSize
+                )
                 let composition = AVMutableComposition()
                 guard let compVideoTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
                     self.handleSaveOrCompositionFailure(
@@ -1928,7 +2030,7 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
                 let overlayLayer = CALayer(); overlayLayer.frame = parentLayer.bounds
                 parentLayer.addSublayer(videoLayer); parentLayer.addSublayer(overlayLayer)
 
-                let apexIndex = TaperedTracerRibbon.apexIndex(in: compData.points)
+                let apexIndex = TaperedTracerRibbon.apexIndex(in: mappedPoints)
                 let assetDurationSeconds = max(0.5, CMTimeGetSeconds(timeRange.duration))
                 let remainingAfterShot = max(0.6, assetDurationSeconds - compData.delay)
                 let endHoldBuffer = min(0.65, max(0.20, remainingAfterShot * 0.22))
@@ -1940,9 +2042,9 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
                 var climbDuration = animDuration * 0.36
                 var dropBubbleFraction = 0.78
 
-                if compData.points.count > 1 {
+                if mappedPoints.count > 1 {
                     let ribbonBuild = TaperedTracerRibbon.buildCoreAnimationLayers(
-                        normalizedPoints: compData.points,
+                        normalizedPoints: mappedPoints,
                         renderSize: renderSize,
                         beginTime: compData.delay,
                         totalDuration: animDuration
@@ -1952,8 +2054,8 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
                     overlayLayer.addSublayer(ribbonBuild.layer)
                 }
 
-                let apexPointNorm = compData.points.indices.contains(apexIndex) ? compData.points[apexIndex] : CGPoint(x: 0.5, y: 0.4)
-                let lastPointNorm = compData.points.last ?? CGPoint(x: 0.6, y: 0.6)
+                let apexPointNorm = mappedPoints.indices.contains(apexIndex) ? mappedPoints[apexIndex] : CGPoint(x: 0.5, y: 0.4)
+                let lastPointNorm = mappedPoints.last ?? CGPoint(x: 0.6, y: 0.6)
                 let apexX = apexPointNorm.x * renderSize.width; let apexY = (1.0 - apexPointNorm.y) * renderSize.height
                 let carryX = lastPointNorm.x * renderSize.width; let carryY = (1.0 - lastPointNorm.y) * renderSize.height
                 let isTooClose = hypot(apexX - carryX, apexY - carryY) < (renderSize.width * 0.15)
@@ -1986,7 +2088,7 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
                         launchDeg: compData.launch
                     )
                     let speedBubble = self.createStyledBubbleLayer(text: speedText, gradientColors: [UIColor(red: 0.10, green: 0.25, blue: 0.45, alpha: 0.85).cgColor, UIColor(red: 0.05, green: 0.12, blue: 0.25, alpha: 0.90).cgColor], arrow: .left, renderSize: renderSize)
-                    let firstPt = compData.points.first ?? CGPoint(x:0.5, y:0.8); let startX = firstPt.x * renderSize.width; let startY = (1.0 - firstPt.y) * renderSize.height
+                    let firstPt = mappedPoints.first ?? CGPoint(x:0.5, y:0.8); let startX = firstPt.x * renderSize.width; let startY = (1.0 - firstPt.y) * renderSize.height
                     speedBubble.position = clampCenter(
                         CGPoint(x: startX + 15 + speedBubble.bounds.width/2, y: startY - 30 + speedBubble.bounds.height/2),
                         speedBubble.bounds.size
@@ -2007,7 +2109,7 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
                 }
 
                 var layerConfig = AVVideoCompositionLayerInstruction.Configuration(assetTrack: compVideoTrack)
-                layerConfig.setTransform(transform, at: .zero)
+                layerConfig.setTransform(normalizedTransform, at: .zero)
                 let layerInstruction = AVVideoCompositionLayerInstruction(configuration: layerConfig)
 
                 let instructionConfig = AVVideoCompositionInstruction.Configuration(
@@ -2065,7 +2167,7 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
     }
 
     private func createStyledBubbleLayer(text: String, gradientColors: [CGColor], arrow: ArrowDirection, renderSize: CGSize) -> CALayer {
-        let fontSize = renderSize.height * 0.026
+        let fontSize = min(renderSize.width, renderSize.height) * 0.026
         let systemFont = UIFont.systemFont(ofSize: fontSize, weight: .bold)
         let roundedFont: UIFont
         if let descriptor = systemFont.fontDescriptor.withDesign(.rounded) { roundedFont = UIFont(descriptor: descriptor, size: fontSize) } else { roundedFont = systemFont }

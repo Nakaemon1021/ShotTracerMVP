@@ -241,6 +241,40 @@ struct SettingsSheet: View {
                     }
                 }
 
+                #if DEBUG
+                Section {
+                    Toggle(
+                        isOn: Binding(
+                            get: { entitlement.isDebugProOverrideEnabled },
+                            set: { enabled in
+                                entitlement.debugSetProOverride(enabled)
+                                vm.syncCaptureQuality(isProUnlocked: entitlement.canUse4KCapture)
+                            }
+                        )
+                    ) {
+                        Label("デバッグ用PRO切替", systemImage: "ladybug.fill")
+                    }
+
+                    HStack {
+                        Text("無料枠カウント（当日）")
+                        Spacer()
+                        Text("残り \(entitlement.debugRemainingFreeQuotaCount) / \(entitlement.freeDailyLimit) 回")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Button {
+                        entitlement.debugResetDailyFreeShots()
+                    } label: {
+                        Label("無料回数をリセット", systemImage: "arrow.counterclockwise")
+                    }
+                } header: {
+                    Text("開発・テスト用（DEBUG限定）")
+                } footer: {
+                    Text("#if DEBUG により開発ビルドでのみ表示されます。App Store公開版（Release / Archiveビルド）には一切表示・同梱されません。")
+                }
+                #endif
+
                 Section {
                     ForEach(CameraManager.CaptureQualityPreset.allCases, id: \.rawValue) { preset in
                         Button {

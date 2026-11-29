@@ -164,6 +164,9 @@ final class EntitlementManager: ObservableObject {
         static let cachedProUnlocked = "entitlement.cachedProUnlocked"
         static let dailyShotDateKey = "entitlement.dailyShotDateKey"
         static let dailyShotCount = "entitlement.dailyShotCount"
+        #if DEBUG
+        static let debugProOverride = "entitlement.debugProOverride"
+        #endif
     }
 
     @Published private(set) var isProUnlocked: Bool
@@ -172,12 +175,16 @@ final class EntitlementManager: ObservableObject {
     @Published private(set) var isPurchasing: Bool = false
     @Published private(set) var statusMessage: String?
     @Published private(set) var usedFreeShotsToday: Int = 0
+    #if DEBUG
+    @Published private(set) var isDebugProOverrideEnabled: Bool = false
+    #endif
 
     let freeDailyLimit: Int
     private let userDefaults: UserDefaults
     private let storeClient: StoreKitClientProtocol
     private let calendar: Calendar
     private let nowProvider: () -> Date
+    private var verifiedOrCachedProUnlocked: Bool
     private var updatesTask: Task<Void, Never>?
 
     var remainingFreeShotsToday: Int {
@@ -214,7 +221,15 @@ final class EntitlementManager: ObservableObject {
         self.storeClient = storeClient
         self.calendar = calendar
         self.nowProvider = nowProvider
-        self.isProUnlocked = userDefaults.bool(forKey: StorageKey.cachedProUnlocked)
+        let cachedPro = userDefaults.bool(forKey: StorageKey.cachedProUnlocked)
+        self.verifiedOrCachedProUnlocked = cachedPro
+        #if DEBUG
+        let debugOverride = userDefaults.bool(forKey: StorageKey.debugProOverride)
+        self.isDebugProOverrideEnabled = debugOverride
+        self.isProUnlocked = cachedPro || debugOverride
+        #else
+        self.isProUnlocked = cachedPro
+        #endif
         refreshDailyQuotaIfNeeded()
 
         if autoStartTasks {
@@ -358,6 +373,28 @@ final class EntitlementManager: ObservableObject {
         statusMessage = nil
     }
 
+    #if DEBUG
+    var debugRemainingFreeQuotaCount: Int {
+        max(0, freeDailyLimit - effectiveUsedShotsToday())
+    }
+
+    func debugSetProOverride(_ enabled: Bool) {
+        isDebugProOverrideEnabled = enabled
+        userDefaults.set(enabled, forKey: StorageKey.debugProOverride)
+        syncEffectiveProUnlocked()
+        statusMessage = enabled
+            ? "デバッグ用PROを有効化しました（無制限・4K解放）"
+            : "デバッグ用PROをOFFにしました（無料枠モード）"
+    }
+
+    func debugResetDailyFreeShots() {
+        usedFreeShotsToday = 0
+        userDefaults.set(0, forKey: StorageKey.dailyShotCount)
+        userDefaults.set(currentDayKey(), forKey: StorageKey.dailyShotDateKey)
+        statusMessage = "本日の無料計測回数をリセットしました（残り\(freeDailyLimit) / \(freeDailyLimit)回）"
+    }
+    #endif
+
     private func applyVerifiedEntitlementState(_ state: VerifiedEntitlementState) {
         if state.hasActiveProEntitlement {
             setProUnlocked(true)
@@ -370,8 +407,20 @@ final class EntitlementManager: ObservableObject {
     }
 
     private func setProUnlocked(_ unlocked: Bool) {
-        isProUnlocked = unlocked
+        verifiedOrCachedProUnlocked = unlocked
         userDefaults.set(unlocked, forKey: StorageKey.cachedProUnlocked)
+        syncEffectiveProUnlocked()
+    }
+
+    private func syncEffectiveProUnlocked() {
+        #if DEBUG
+        let effective = verifiedOrCachedProUnlocked || isDebugProOverrideEnabled
+        #else
+        let effective = verifiedOrCachedProUnlocked
+        #endif
+        if isProUnlocked != effective {
+            isProUnlocked = effective
+        }
     }
 
     private func currentDayKey() -> String {

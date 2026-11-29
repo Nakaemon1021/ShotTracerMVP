@@ -28,7 +28,13 @@ struct ImportedVideoFile: Transferable {
 }
 
 struct MeasurementScreen: View {
+    nonisolated struct ScreenLayoutMetrics: Equatable, Sendable {
+        var size: CGSize = .zero
+        var safeAreaTop: CGFloat = 0
+    }
+
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @EnvironmentObject private var entitlement: EntitlementManager
     @AppStorage("hasAcceptedEstimationDisclaimer") private var hasAcceptedEstimationDisclaimer = false
     @StateObject private var vm = MeasurementViewModel()
@@ -38,43 +44,37 @@ struct MeasurementScreen: View {
     @State private var showPaywallSheet = false
     @State private var showSettingsSheet = false
     @State private var showDisclaimerSheet = false
+    @State private var screenLayout = ScreenLayoutMetrics()
+
+    private var isPortraitScreen: Bool {
+        if screenLayout.size.width > 0 && screenLayout.size.height > 0 {
+            return screenLayout.size.height > screenLayout.size.width
+        }
+        return verticalSizeClass != .compact
+    }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea() // 全体の背景（ピラーボックスの余白）を黒に
             
-            // 映像とグラフィック領域のみを16:9に固定
-            ZStack {
+            // 映像とグラフィック領域（縦画面はInstagram等に適した全画面、横画面は16:9フィット）
+            GeometryReader { mediaScreenGeo in
+                let mediaSize = Self.mediaContainerSize(
+                    screenSize: mediaScreenGeo.size,
+                    thumbnailSize: vm.videoThumbnail?.size
+                )
+
+                ZStack {
                 // 1. 映像レイヤー
-                CameraPreviewView(session: vm.camera.session) { layer in
-                    vm.camera.setPreviewLayer(layer)
-                }
-                .onAppear {
-                    isScreenVisible = true
-                    vm.canBeginMeasurementGate = {
-                        if entitlement.canStartMeasurement {
-                            return true
-                        } else {
-                            showPaywallSheet = true
-                            return false
-                        }
+                CameraPreviewView(
+                    session: vm.camera.session,
+                    onPreviewLayer: { layer in
+                        vm.camera.setPreviewLayer(layer)
+                    },
+                    onLayoutChanged: {
+                        vm.camera.notifyPreviewLayoutChanged()
                     }
-                    vm.onShotCompleted = {
-                        _ = entitlement.recordCompletedMeasurement()
-                    }
-                    vm.syncCaptureQuality(isProUnlocked: entitlement.canUse4KCapture)
-                    vm.refreshRecoveredVideos()
-                    vm.refreshPermissionStatuses()
-                    vm.camera.start()
-                    vm.selectedClub = "Driver" // デフォルト
-                    if !hasAcceptedEstimationDisclaimer {
-                        showDisclaimerSheet = true
-                    }
-                }
-                .onDisappear {
-                    isScreenVisible = false
-                    vm.stopMeasurement()
-                }
+                )
                 
                 // 動画モードの時は、サムネイル画像をカメラ映像の「上」に重ねて表示する
                 if let thumbnail = vm.videoThumbnail {
@@ -97,19 +97,26 @@ struct MeasurementScreen: View {
                         .onTapGesture(coordinateSpace: .local) { location in
                             if vm.phase == .shotTracking {
                                 vm.forceEndAndSave()
-
+                            } else if vm.phase == .armed && vm.isVideoMode {
+                                // 解析中の誤タップによる再初期化を防ぐ
+                                return
                             } else if vm.isTapEnabled {
-
-                                // 動画モードでは、armTrackingより先に正規化座標を設定する
+                                let normalizedVideoPt: CGPoint?
                                 if let thumbnail = vm.videoThumbnail {
-                                    vm.aimPointNormalized = normalizedPointForAspectFillTap(
+                                    normalizedVideoPt = normalizedPointForAspectFillTap(
                                         location: location,
                                         containerSize: geo.size,
                                         imageSize: thumbnail.size
                                     )
+                                } else {
+                                    normalizedVideoPt = nil
                                 }
 
-                                vm.armTracking(atPixelPoint: location, in: geo.size)
+                                vm.armTracking(
+                                    atPixelPoint: location,
+                                    in: geo.size,
+                                    normalizedVideoPoint: normalizedVideoPt
+                                )
                             }
                         }
                 }
@@ -118,6 +125,7 @@ struct MeasurementScreen: View {
                 GeometryReader { geo in
                     let screenW = geo.size.width
                     let screenH = geo.size.height
+                    let isPortraitMedia = screenH > screenW
                     let displayTracerPoints = displayNormalizedPoints(
                         vm.tracerPointsNormalized,
                         containerSize: geo.size,
@@ -142,7 +150,7 @@ struct MeasurementScreen: View {
 
                                 FocusCircleView(
                                     position: displayPoint,
-                                    size: 0.045 * screenW
+                                    size: max(0.045 * screenW, 28)
                                 )
                             }
                         } else {
@@ -180,10 +188,12 @@ struct MeasurementScreen: View {
                             if vm.showMetricsOverlay && vm.metrics.carryYards > 0 && displayTracerPoints.count > 1 {
                                 let layout = calculateLayout(points: displayTracerPoints, width: screenW, height: screenH)
                                 let clampPos = { (x: CGFloat, y: CGFloat, halfW: CGFloat, halfH: CGFloat) -> CGPoint in
-                                    let minX = min(halfW, screenW * 0.5)
-                                    let maxX = max(minX, screenW - halfW)
-                                    let minY = min(halfH, screenH * 0.5)
-                                    let maxY = max(minY, screenH - halfH)
+                                    let minX = min(halfW + 8, screenW * 0.5)
+                                    let maxX = max(minX, screenW - halfW - 8)
+                                    let topSafeMargin: CGFloat = isPortraitMedia ? 112 : halfH
+                                    let bottomSafeMargin: CGFloat = isPortraitMedia ? 76 : halfH
+                                    let minY = min(max(halfH, topSafeMargin), screenH * 0.5)
+                                    let maxY = max(minY, screenH - max(halfH, bottomSafeMargin))
                                     return CGPoint(
                                         x: min(max(x, minX), maxX),
                                         y: min(max(y, minY), maxY)
@@ -241,143 +251,32 @@ struct MeasurementScreen: View {
                         }
                     }
                 }
+                }
+                .frame(width: mediaSize.width, height: mediaSize.height)
+                .clipped()
+                .position(
+                    x: mediaScreenGeo.size.width * 0.5,
+                    y: mediaScreenGeo.size.height * 0.5
+                )
             }
-            .aspectRatio(16/9, contentMode: .fit)
-            .clipped()
             .ignoresSafeArea()
             
             
             // ----------------------------------------------------
-            // 4. UIコントロール層
+            // 4. UIコントロール層（GeometryReaderを使わず独立した@ObservedObjectサブビューで確実に再描画）
             // ----------------------------------------------------
             
-            GeometryReader { topGeo in
-                let isPortrait = topGeo.size.height > topGeo.size.width
-                let globalMinY = topGeo.frame(in: .global).minY
-                let windowTopInset = Self.currentWindowSafeAreaInsets().top
-                let minimumTopY: CGFloat = isPortrait
-                    ? max(windowTopInset + 8, 20)
-                    : max(windowTopInset, 16)
-                let extraTopPadding = max(0, minimumTopY - globalMinY)
-
-                VStack(spacing: 10) {
-                    if isPortrait {
-                        VStack(spacing: 8) {
-                            HStack(spacing: 8) {
-                                clubMenuButton
-                                Spacer(minLength: 8)
-                                statsToggleButton
-                                zoomControlPill
-                                settingsButton
-                            }
-                            HStack(spacing: 8) {
-                                proQuotaButton
-                                if !vm.recoveredVideos.isEmpty {
-                                    recoveredVideosButton
-                                }
-                                Spacer()
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    } else {
-                        HStack(spacing: 8) {
-                            clubMenuButton
-                            Spacer(minLength: 8)
-                            if !vm.recoveredVideos.isEmpty {
-                                recoveredVideosButton
-                            }
-                            proQuotaButton
-                            statsToggleButton
-                            zoomControlPill
-                            settingsButton
-                        }
-                        .padding(.horizontal, 16)
-                    }
-
-                    HStack {
-                        Spacer()
-                        Text(vm.hintText)
-                            .font(.subheadline)
-                            .bold()
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(Color.black.opacity(0.5))
-                            .foregroundStyle(Color.white)
-                            .clipShape(Capsule())
-                        Spacer()
-                    }
-                    .padding(.horizontal, 16)
-                    
-                    if vm.isRecording && vm.videoThumbnail == nil {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(Color.red)
-                                .frame(width: 12, height: 12)
-                            Text("REC")
-                                .font(.headline)
-                                .bold()
-                                .foregroundStyle(.white)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.6))
-                        .clipShape(Capsule())
-                    }
-
-                    if let thermalMessage = vm.thermalWarningMessage {
-                        HStack(spacing: 6) {
-                            Image(systemName: "thermometer.sun.fill")
-                                .font(.caption)
-                            Text(thermalMessage)
-                                .font(.caption2.bold())
-                                .lineLimit(2)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.orange.opacity(0.88))
-                        .foregroundStyle(.white)
-                        .clipShape(Capsule())
-                        .padding(.horizontal, 16)
-                    }
-
-                    if let prompt = vm.activePermissionPrompt,
-                       !(prompt.kind == .camera && !vm.isVideoMode) {
-                        HStack(spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.yellow)
-                            Text(prompt.message)
-                                .font(.caption)
-                                .foregroundStyle(.white)
-                                .lineLimit(3)
-                            Button("設定を開く") {
-                                vm.openSystemSettings()
-                            }
-                            .font(.caption.bold())
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.blue)
-                            .foregroundStyle(.white)
-                            .clipShape(Capsule())
-
-                            Button {
-                                vm.dismissPermissionPrompt()
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.white.opacity(0.8))
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.82))
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                        .padding(.horizontal, 16)
-                    }
-
-                    Spacer()
-                }
-                .padding(.top, extraTopPadding)
+            VStack(spacing: 0) {
+                TopOverlayBar(
+                    vm: vm,
+                    entitlement: entitlement,
+                    isPortrait: isPortraitScreen,
+                    safeAreaTop: screenLayout.safeAreaTop,
+                    showRecoveredVideosSheet: $showRecoveredVideosSheet,
+                    showPaywallSheet: $showPaywallSheet,
+                    showSettingsSheet: $showSettingsSheet
+                )
+                Spacer(minLength: 0)
             }
 
             if vm.isCameraPermissionDenied && !vm.isVideoMode {
@@ -434,6 +333,7 @@ struct MeasurementScreen: View {
             .ignoresSafeArea()
             .onChange(of: selectedItem) {
                 guard let item = selectedItem else { return }
+                vm.beginVideoImportLoading()
                 Task {
                     do {
                         guard let video = try await item.loadTransferable(
@@ -468,6 +368,41 @@ struct MeasurementScreen: View {
                 BottomControlBar(vm: vm)
             }
             .ignoresSafeArea()
+        }
+        .onGeometryChange(for: ScreenLayoutMetrics.self) { proxy in
+            ScreenLayoutMetrics(
+                size: proxy.size,
+                safeAreaTop: proxy.safeAreaInsets.top
+            )
+        } action: { newMetrics in
+            screenLayout = newMetrics
+        }
+        .onAppear {
+            isScreenVisible = true
+            vm.canBeginMeasurementGate = {
+                if entitlement.canStartMeasurement {
+                    return true
+                } else {
+                    showPaywallSheet = true
+                    return false
+                }
+            }
+            vm.onShotCompleted = {
+                _ = entitlement.recordCompletedMeasurement()
+            }
+            vm.syncCaptureQuality(isProUnlocked: entitlement.canUse4KCapture)
+            vm.refreshRecoveredVideos()
+            vm.refreshPermissionStatuses()
+            if !vm.isVideoMode {
+                vm.camera.start()
+            }
+            if !hasAcceptedEstimationDisclaimer {
+                showDisclaimerSheet = true
+            }
+        }
+        .onDisappear {
+            isScreenVisible = false
+            vm.stopMeasurement()
         }
         .statusBar(hidden: true)
         .persistentSystemOverlays(.hidden)
@@ -590,16 +525,257 @@ struct MeasurementScreen: View {
         )
     }
     
-    private static func currentWindowSafeAreaInsets() -> UIEdgeInsets {
-        let scenes = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-        let activeWindow = scenes
-            .first(where: { $0.activationState == .foregroundActive })?
-            .windows
-            .first(where: \.isKeyWindow)
-            ?? scenes.flatMap(\.windows).first(where: \.isKeyWindow)
-            ?? scenes.flatMap(\.windows).first
-        return activeWindow?.safeAreaInsets ?? .zero
+    nonisolated static func mediaContainerSize(
+        screenSize: CGSize,
+        thumbnailSize: CGSize?
+    ) -> CGSize {
+        guard screenSize.width > 0, screenSize.height > 0 else {
+            return .zero
+        }
+        let isPortraitScreen = screenSize.height > screenSize.width
+
+        if isPortraitScreen {
+            if let thumb = thumbnailSize,
+               thumb.width > 0,
+               thumb.height > 0,
+               thumb.width > thumb.height {
+                let fittedHeight = min(
+                    screenSize.height,
+                    screenSize.width * (thumb.height / thumb.width)
+                )
+                return CGSize(width: screenSize.width, height: fittedHeight)
+            }
+            return screenSize
+        } else {
+            if let thumb = thumbnailSize,
+               thumb.width > 0,
+               thumb.height > 0,
+               thumb.height > thumb.width {
+                let fittedWidth = min(
+                    screenSize.width,
+                    screenSize.height * (thumb.width / thumb.height)
+                )
+                return CGSize(width: fittedWidth, height: screenSize.height)
+            }
+            let targetAspect: CGFloat = 16.0 / 9.0
+            let screenAspect = screenSize.width / screenSize.height
+            if screenAspect >= targetAspect {
+                return CGSize(
+                    width: screenSize.height * targetAspect,
+                    height: screenSize.height
+                )
+            } else {
+                return CGSize(
+                    width: screenSize.width,
+                    height: screenSize.width / targetAspect
+                )
+            }
+        }
+    }
+
+    private func displayPointForAspectFillNormalizedPoint(
+        normalizedPoint: CGPoint,
+        containerSize: CGSize,
+        imageSize: CGSize
+    ) -> CGPoint {
+        guard containerSize.width > 0,
+              containerSize.height > 0,
+              imageSize.width > 0,
+              imageSize.height > 0 else {
+            return CGPoint(
+                x: containerSize.width / 2,
+                y: containerSize.height / 2
+            )
+        }
+
+        let scale = max(
+            containerSize.width / imageSize.width,
+            containerSize.height / imageSize.height
+        )
+
+        let displayedWidth = imageSize.width * scale
+        let displayedHeight = imageSize.height * scale
+
+        let cropX = max(
+            0,
+            (displayedWidth - containerSize.width) / 2
+        )
+
+        let cropY = max(
+            0,
+            (displayedHeight - containerSize.height) / 2
+        )
+
+        return CGPoint(
+            x: normalizedPoint.x * displayedWidth - cropX,
+            y: normalizedPoint.y * displayedHeight - cropY
+        )
+    }
+
+    private func displayNormalizedPoints(
+        _ points: [CGPoint],
+        containerSize: CGSize,
+        thumbnailSize: CGSize?
+    ) -> [CGPoint] {
+        guard let thumbnailSize,
+              containerSize.width > 0,
+              containerSize.height > 0,
+              thumbnailSize.width > 0,
+              thumbnailSize.height > 0 else {
+            return points
+        }
+
+        return points.map { point in
+            let displayPoint = displayPointForAspectFillNormalizedPoint(
+                normalizedPoint: point,
+                containerSize: containerSize,
+                imageSize: thumbnailSize
+            )
+            return CGPoint(
+                x: displayPoint.x / containerSize.width,
+                y: displayPoint.y / containerSize.height
+            )
+        }
+    }
+}
+
+struct TopOverlayBar: View {
+    @ObservedObject var vm: MeasurementViewModel
+    @ObservedObject var entitlement: EntitlementManager
+    let isPortrait: Bool
+    let safeAreaTop: CGFloat
+    @Binding var showRecoveredVideosSheet: Bool
+    @Binding var showPaywallSheet: Bool
+    @Binding var showSettingsSheet: Bool
+
+    private var topPadding: CGFloat {
+        if isPortrait {
+            return safeAreaTop >= 20 ? 8 : max(16, 54 - safeAreaTop)
+        } else {
+            return max(12, 16 - safeAreaTop)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if isPortrait {
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        clubMenuButton
+                        Spacer(minLength: 8)
+                        statsToggleButton
+                        zoomControlPill
+                        settingsButton
+                    }
+                    HStack(spacing: 8) {
+                        proQuotaButton
+                        if !vm.recoveredVideos.isEmpty {
+                            recoveredVideosButton
+                        }
+                        Spacer()
+                    }
+                }
+                .padding(.horizontal, 16)
+            } else {
+                HStack(spacing: 8) {
+                    clubMenuButton
+                    Spacer(minLength: 8)
+                    if !vm.recoveredVideos.isEmpty {
+                        recoveredVideosButton
+                    }
+                    proQuotaButton
+                    statsToggleButton
+                    zoomControlPill
+                    settingsButton
+                }
+                .padding(.horizontal, 16)
+            }
+
+            if let hint = vm.renderedHintBanner {
+                HStack {
+                    Spacer()
+                    Text(hint)
+                        .font(.subheadline)
+                        .bold()
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.5))
+                        .foregroundStyle(Color.white)
+                        .clipShape(Capsule())
+                        .id(hint)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+            }
+
+            if vm.isRecording && vm.videoThumbnail == nil {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 12, height: 12)
+                    Text("REC")
+                        .font(.headline)
+                        .bold()
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.6))
+                .clipShape(Capsule())
+            }
+
+            if let thermalMessage = vm.thermalWarningMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "thermometer.sun.fill")
+                        .font(.caption)
+                    Text(thermalMessage)
+                        .font(.caption2.bold())
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.88))
+                .foregroundStyle(.white)
+                .clipShape(Capsule())
+                .padding(.horizontal, 16)
+            }
+
+            if let prompt = vm.activePermissionPrompt,
+               !(prompt.kind == .camera && !vm.isVideoMode) {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.yellow)
+                    Text(prompt.message)
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                        .lineLimit(3)
+                    Button("設定を開く") {
+                        vm.openSystemSettings()
+                    }
+                    .font(.caption.bold())
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.blue)
+                    .foregroundStyle(.white)
+                    .clipShape(Capsule())
+
+                    Button {
+                        vm.dismissPermissionPrompt()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.82))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal, 16)
+            }
+        }
+        .padding(.top, topPadding)
     }
 
     private var clubMenuButton: some View {
@@ -730,72 +906,6 @@ struct MeasurementScreen: View {
                 .clipShape(Capsule())
         }
     }
-    
-    private func displayPointForAspectFillNormalizedPoint(
-        normalizedPoint: CGPoint,
-        containerSize: CGSize,
-        imageSize: CGSize
-    ) -> CGPoint {
-        guard containerSize.width > 0,
-              containerSize.height > 0,
-              imageSize.width > 0,
-              imageSize.height > 0 else {
-            return CGPoint(
-                x: containerSize.width / 2,
-                y: containerSize.height / 2
-            )
-        }
-
-        let scale = max(
-            containerSize.width / imageSize.width,
-            containerSize.height / imageSize.height
-        )
-
-        let displayedWidth = imageSize.width * scale
-        let displayedHeight = imageSize.height * scale
-
-        let cropX = max(
-            0,
-            (displayedWidth - containerSize.width) / 2
-        )
-
-        let cropY = max(
-            0,
-            (displayedHeight - containerSize.height) / 2
-        )
-
-        return CGPoint(
-            x: normalizedPoint.x * displayedWidth - cropX,
-            y: normalizedPoint.y * displayedHeight - cropY
-        )
-    }
-
-    private func displayNormalizedPoints(
-        _ points: [CGPoint],
-        containerSize: CGSize,
-        thumbnailSize: CGSize?
-    ) -> [CGPoint] {
-        guard let thumbnailSize,
-              containerSize.width > 0,
-              containerSize.height > 0,
-              thumbnailSize.width > 0,
-              thumbnailSize.height > 0 else {
-            return points
-        }
-
-        return points.map { point in
-            let displayPoint = displayPointForAspectFillNormalizedPoint(
-                normalizedPoint: point,
-                containerSize: containerSize,
-                imageSize: thumbnailSize
-            )
-            return CGPoint(
-                x: displayPoint.x / containerSize.width,
-                y: displayPoint.y / containerSize.height
-            )
-        }
-    }
-    
 }
 
 // ★ 追加：キュッとフォーカスされるアニメーションを持つロックオン枠
@@ -896,7 +1006,7 @@ struct TriangleShape: Shape {
 struct TargetGuideOverlay: View {
     var body: some View {
         GeometryReader { geo in
-            let w = geo.size.width * 0.12
+            let w = max(geo.size.width * 0.12, 64)
             ZStack {
                 RoundedRectangle(cornerRadius: 12)
                     .stroke(Color.yellow.opacity(0.9), style: StrokeStyle(lineWidth: 3, dash: [8]))

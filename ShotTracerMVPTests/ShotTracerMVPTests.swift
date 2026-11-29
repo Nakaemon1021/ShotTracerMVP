@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import UIKit
 import Testing
 import CoreGraphics
 import CoreMedia
@@ -816,6 +817,307 @@ struct ShotTracerMVPTests {
         #expect(reqA != nil)
         #expect(reqB != nil)
         #expect(reqA !== reqB)
+    }
+
+    @Test func portraitMediaContainerUsesFullScreenAndMapsAspectFillPointsAccurately() {
+        let portraitScreen = CGSize(width: 402, height: 874)
+        let landscapeScreen = CGSize(width: 874, height: 402)
+
+        // 1. 縦画面ライブカメラ（thumbnail == nil）は16:9ではなく全画面サイズになること
+        let livePortraitSize = MeasurementScreen.mediaContainerSize(
+            screenSize: portraitScreen,
+            thumbnailSize: nil
+        )
+        #expect(livePortraitSize == portraitScreen)
+
+        // 2. 縦画面で縦長動画（Instagramリール等 9:16）をインポートした時も全画面サイズになること
+        let portraitVideoSize = MeasurementScreen.mediaContainerSize(
+            screenSize: portraitScreen,
+            thumbnailSize: CGSize(width: 1080, height: 1920)
+        )
+        #expect(portraitVideoSize == portraitScreen)
+
+        // 3. 横画面ライブカメラは従来通り 16:9 フィットになること
+        let liveLandscapeSize = MeasurementScreen.mediaContainerSize(
+            screenSize: landscapeScreen,
+            thumbnailSize: nil
+        )
+        #expect(abs(liveLandscapeSize.width / liveLandscapeSize.height - 16.0 / 9.0) < 0.001)
+        #expect(abs(liveLandscapeSize.height - 402.0) < 0.001)
+
+        // 4. 縦全画面プレビュー（19.5:9 AspectFill）上の正規化座標が 9:16 出力動画座標へ正確に逆変換されること
+        let render9x16 = CGSize(width: 1080, height: 1920)
+        let mappedPortrait = CameraManager.videoNormalizedPoints(
+            fromViewNormalizedPoints: [
+                CGPoint(x: 0.5, y: 0.8),
+                CGPoint(x: 1.0, y: 0.2)
+            ],
+            previewBoundsSize: portraitScreen,
+            renderSize: render9x16
+        )
+        // 中央 X=0.5 はクロップ後も 0.5 のまま、上下 Y は縦フィットのため不変
+        #expect(abs(mappedPortrait[0].x - 0.5) < 0.0001)
+        #expect(abs(mappedPortrait[0].y - 0.8) < 0.0001)
+        // 画面右端 X=1.0 は 9:16 動画内では左右クロップ分だけ内側（約 0.9089）に対応する
+        #expect(mappedPortrait[1].x > 0.88 && mappedPortrait[1].x < 0.93)
+        #expect(abs(mappedPortrait[1].y - 0.2) < 0.0001)
+    }
+
+    @Test func importModeAndPostTracerNeverShowPointCameraAtBallHint() {
+        let vm = MeasurementViewModel()
+        defer { vm.stopMeasurement() }
+
+        let liveDefaultPrompt = "ボールをタップ、またはAuto Modeを開始"
+
+        // 初期状態でも「カメラをボールに向けてください」を含まないこと
+        #expect(vm.hintText != "カメラをボールに向けてください")
+
+        // 1. IMPORT開始直後は「動画を読み込み中...」になり、カメラ誘導文が出ないこと
+        vm.beginVideoImportLoading()
+        #expect(vm.isVideoMode == true)
+        #expect(vm.visibleHintText == "動画を読み込み中...")
+        #expect(vm.renderedHintBanner == "動画を読み込み中...")
+        #expect(vm.visibleHintText != liveDefaultPrompt)
+
+        // 万一 IMPORT 中にカメラ用アイドル文言が混入しても、動画用の案内文へ安全に補正されること
+        vm.hintText = liveDefaultPrompt
+        #expect(vm.visibleHintText == "動画を読み込み中...")
+        #expect(vm.renderedHintBanner == "動画を読み込み中...")
+
+        // サムネイル取得完了後＆リセット時は IMPORT 用タップ案内になること
+        vm.videoThumbnail = UIImage()
+        vm.resetTracer()
+        #expect(vm.visibleHintText == "動画内のボールをタップして解析開始")
+        #expect(vm.renderedHintBanner == "動画内のボールをタップして解析開始")
+        #expect(vm.visibleHintText != liveDefaultPrompt)
+
+        // 2. IMPORT動画の計測中（ボールタップ後 .armed / ショット検知中 .shotTracking）も
+        //    「ボールをタップ、またはAuto Modeを開始」が一切表示されず適切な解析中表示になること
+        vm.armTracking(
+            atPixelPoint: CGPoint(x: 200, y: 600),
+            in: CGSize(width: 400, height: 800),
+            normalizedVideoPoint: CGPoint(x: 0.5, y: 0.75)
+        )
+        #expect(vm.phase == .armed)
+        #expect(vm.visibleHintText == "動画を解析中... しばらくお待ちください")
+        #expect(vm.renderedHintBanner == "動画を解析中... しばらくお待ちください")
+        vm.hintText = liveDefaultPrompt
+        #expect(vm.visibleHintText == "動画を解析中... しばらくお待ちください")
+        #expect(vm.renderedHintBanner == "動画を解析中... しばらくお待ちください")
+
+        vm.phase = .shotTracking
+        vm.hintText = liveDefaultPrompt
+        #expect(vm.visibleHintText == "ショット検知！弾道を解析中...")
+        #expect(vm.renderedHintBanner == "ショット検知！弾道を解析中...")
+
+        // 3. トレースライン表示後（phase == .idle && tracerPointsNormalized.count > 1）は
+        //    カメラ用・タップ前の案内が一切表示されないこと
+        vm.phase = .idle
+        let startPt = CGPoint(x: 0.64, y: 0.86)
+        vm.simulatePostImpactTrackingForTesting(
+            startPoint: startPt,
+            samples: [
+                (point: startPt, timeSeconds: 1.00),
+                (point: CGPoint(x: 0.64, y: 0.58), timeSeconds: 1.05),
+                (point: CGPoint(x: 0.63, y: 0.52), timeSeconds: 1.09)
+            ],
+            isVideoMode: true,
+            club: "Driver"
+        )
+        defer { vm.finishTracerRevealImmediately() }
+
+        #expect(vm.phase == .idle)
+        #expect(vm.tracerPointsNormalized.count > 1)
+
+        vm.hintText = "カメラをボールに向けてください"
+        #expect(vm.visibleHintText == nil)
+        #expect(vm.renderedHintBanner == nil)
+
+        vm.hintText = "動画内のボールをタップして解析開始"
+        #expect(vm.visibleHintText == nil)
+        #expect(vm.renderedHintBanner == nil)
+
+        vm.hintText = liveDefaultPrompt
+        #expect(vm.visibleHintText == nil)
+        #expect(vm.renderedHintBanner == nil)
+
+        // 合成書き出し中は「解析完了！トレーサー動画を保存中...」と表示されること
+        vm.hintText = "解析完了！トレーサー動画を保存中..."
+        #expect(vm.visibleHintText == "解析完了！トレーサー動画を保存中...")
+        #expect(vm.renderedHintBanner == "解析完了！トレーサー動画を保存中...")
+
+        // 保存完了メッセージは直後は表示され、自動消去後は非表示（クリーン画面）になること
+        vm.hintText = "動画をカメラロールに保存しました！"
+        #expect(vm.visibleHintText == "動画をカメラロールに保存しました！")
+        #expect(vm.renderedHintBanner == "動画をカメラロールに保存しました！")
+        vm.dismissPostShotSaveBannerImmediately()
+        #expect(vm.visibleHintText == nil)
+        #expect(vm.renderedHintBanner == nil)
+
+        // エラーメッセージはトレース表示中でも消さずに表示されること
+        vm.hintText = "写真への保存に失敗しました（未保存一覧から再保存できます）"
+        #expect(vm.visibleHintText == "写真への保存に失敗しました（未保存一覧から再保存できます）")
+        #expect(vm.renderedHintBanner == "写真への保存に失敗しました（未保存一覧から再保存できます）")
+
+        // カメラモードへ戻した際は通常のライブカメラ初期案内へ復帰すること
+        vm.returnToLiveCamera()
+        #expect(vm.isVideoMode == false)
+        #expect(vm.renderedHintBanner == liveDefaultPrompt)
+    }
+
+    #if DEBUG
+    @Test func entitlementManagerDebugControlsResetQuotaAndToggleProSafely() async {
+        let suiteName = "test.entitlement.debug.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let mockClient = MockStoreKitClient()
+        mockClient.entitlementToReturn = VerifiedEntitlementState(
+            hasActiveProEntitlement: false,
+            hasUnverifiedEntitlement: false
+        )
+
+        let manager = EntitlementManager(
+            freeDailyLimit: 5,
+            userDefaults: defaults,
+            storeClient: mockClient,
+            autoStartTasks: false
+        )
+
+        // 5回使い切って残り0回にする
+        for _ in 0..<5 {
+            #expect(manager.recordCompletedMeasurement() == true)
+        }
+        #expect(manager.remainingFreeShotsToday == 0)
+        #expect(manager.canStartMeasurement == false)
+
+        // 1. 「無料回数をリセット」で即座に 5 / 5 回へ回復すること
+        manager.debugResetDailyFreeShots()
+        #expect(manager.remainingFreeShotsToday == 5)
+        #expect(manager.debugRemainingFreeQuotaCount == 5)
+        #expect(manager.canStartMeasurement == true)
+
+        // 再度5回使い切った状態から「デバッグ用PRO切替」をONにする
+        for _ in 0..<5 {
+            #expect(manager.recordCompletedMeasurement() == true)
+        }
+        #expect(manager.canStartMeasurement == false)
+
+        manager.debugSetProOverride(true)
+        #expect(manager.isDebugProOverrideEnabled == true)
+        #expect(manager.isProUnlocked == true)
+        #expect(manager.canUse4KCapture == true)
+        #expect(manager.canStartMeasurement == true)
+
+        // StoreKit同期（実課金なし）が走ってもデバッグPRO状態が勝手に消えないこと
+        await manager.refreshCurrentEntitlements()
+        #expect(manager.isProUnlocked == true)
+        #expect(manager.canUse4KCapture == true)
+
+        // Release用のキャッシュキーを汚染していないこと
+        #expect(defaults.bool(forKey: "entitlement.cachedProUnlocked") == false)
+
+        // デバッグPROをOFFに戻すと通常の無料枠判定へ正しく戻ること
+        manager.debugSetProOverride(false)
+        #expect(manager.isDebugProOverrideEnabled == false)
+        #expect(manager.isProUnlocked == false)
+        #expect(manager.canUse4KCapture == false)
+        #expect(manager.canStartMeasurement == false)
+
+        // リセットすれば再度無料モードとしてテスト継続できること
+        manager.debugResetDailyFreeShots()
+        #expect(manager.canStartMeasurement == true)
+        #expect(manager.remainingFreeShotsToday == 5)
+    }
+    #endif
+
+    @Test func allClubsAndBacklit7IronProduceRealisticTrackManMetrics() {
+        // 1. 全7番手の標準弾道（isSyntheticFallback: true）が TrackMan 実測レンジ内に収まること
+        let fallbackPts = [
+            CGPoint(x: 0.6438, y: 0.8600),
+            CGPoint(x: 0.6438, y: 0.8050)
+        ]
+        let expectedRanges: [(club: String, carry: ClosedRange<Double>, apex: ClosedRange<Double>, speed: ClosedRange<Double>, launch: ClosedRange<Double>)] = [
+            ("Driver", 205.0...238.0, 68.0...102.0, 58.0...62.0, 11.5...14.0),
+            ("3W",     188.0...220.0, 68.0...100.0, 54.0...57.5, 12.5...15.0),
+            ("5W",     174.0...206.0, 68.0...100.0, 51.0...54.5, 14.0...16.5),
+            ("7I",     136.0...158.0, 68.0...96.0,  43.5...46.5, 17.5...20.0),
+            ("9I",     116.0...138.0, 66.0...95.0,  39.0...42.5, 21.0...23.5),
+            ("PW",     100.0...122.0, 64.0...92.0,  36.0...39.5, 24.0...27.0),
+            ("SW",      74.0...95.0,  58.0...88.0,  31.5...35.0, 28.0...31.5)
+        ]
+
+        var prevCarry = Double.greatestFiniteMagnitude
+        for item in expectedRanges {
+            let res = MeasurementViewModel.simulate3DLaserTrajectory(
+                .init(
+                    measuredPoints: fallbackPts,
+                    measuredDurationSeconds: 1.0 / 60.0,
+                    club: item.club,
+                    horizontalFOVDegrees: 68.0,
+                    zoomScale: 1.0,
+                    isPortraitSpace: false,
+                    isSyntheticFallback: true
+                )
+            )
+            #expect(item.carry.contains(res.metrics.carryYards), "Carry out of range for \(item.club): \(res.metrics.carryYards)")
+            #expect(item.apex.contains(res.metrics.apexFeet), "Apex out of range for \(item.club): \(res.metrics.apexFeet)")
+            #expect(item.speed.contains(res.metrics.ballSpeedMS), "Speed out of range for \(item.club): \(res.metrics.ballSpeedMS)")
+            #expect(item.launch.contains(res.metrics.launchDeg), "Launch out of range for \(item.club): \(res.metrics.launchDeg)")
+            #expect(abs(res.metrics.directionDeg) < 0.01)
+            #expect(res.metrics.carryYards < prevCarry)
+            prevCarry = res.metrics.carryYards
+        }
+
+        // 2. 逆光練習場（Bay 59）の 7I 実測座標でも 213y / 187ft / 58.8m/s / 24.5° のような過大値にならず現実的な 7I 測定値になること
+        let vm7I = MeasurementViewModel()
+        let startPt = CGPoint(x: 0.6438, y: 0.8600)
+        vm7I.simulatePostImpactTrackingForTesting(
+            startPoint: startPt,
+            samples: [
+                (point: startPt, timeSeconds: 7.691),
+                (point: CGPoint(x: 0.6414, y: 0.5909), timeSeconds: 7.741),
+                (point: CGPoint(x: 0.6414, y: 0.5544), timeSeconds: 7.774)
+            ],
+            isVideoMode: true,
+            club: "7I"
+        )
+        defer { vm7I.finishTracerRevealImmediately() }
+
+        #expect((38.0...52.0).contains(vm7I.metrics.ballSpeedMS))
+        #expect((15.0...21.5).contains(vm7I.metrics.launchDeg))
+        #expect((62.0...102.0).contains(vm7I.metrics.apexFeet))
+        #expect((122.0...172.0).contains(vm7I.metrics.carryYards))
+
+        // 3. 同一7Iでも緩いショットと強いショットで初速・飛距離が単調増加し、左右の打ち出し角符号も一致すること
+        let soft7I = MeasurementViewModel.simulate3DLaserTrajectory(
+            .init(
+                measuredPoints: [
+                    CGPoint(x: 0.500, y: 0.840),
+                    CGPoint(x: 0.494, y: 0.690),
+                    CGPoint(x: 0.490, y: 0.600)
+                ],
+                measuredDurationSeconds: 0.080,
+                club: "7I",
+                sampleTimesSeconds: [0.0, 0.040, 0.080]
+            )
+        )
+        let firm7I = MeasurementViewModel.simulate3DLaserTrajectory(
+            .init(
+                measuredPoints: [
+                    CGPoint(x: 0.500, y: 0.840),
+                    CGPoint(x: 0.508, y: 0.570),
+                    CGPoint(x: 0.514, y: 0.455)
+                ],
+                measuredDurationSeconds: 0.080,
+                club: "7I",
+                sampleTimesSeconds: [0.0, 0.040, 0.080]
+            )
+        )
+        #expect(firm7I.metrics.ballSpeedMS > soft7I.metrics.ballSpeedMS + 2.5)
+        #expect(firm7I.metrics.carryYards > soft7I.metrics.carryYards + 10.0)
+        #expect(soft7I.metrics.directionDeg < -0.2)
+        #expect(firm7I.metrics.directionDeg > 0.2)
     }
 
 }
