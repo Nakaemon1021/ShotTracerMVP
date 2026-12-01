@@ -414,16 +414,61 @@ struct VideoRegressionTests {
         }
     }
 
-    @Test(
-        .enabled(
-            if: VideoRegressionTests.hasConfiguredTestVideos(),
-            "TestVideos に評価用動画が存在しないためスキップします（環境変数 TEST_VIDEO_DIR で動画フォルダを指定可能）"
+    static func resolveAnalyzerConfig(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        override: AnalyzerConfig? = nil
+    ) throws -> AnalyzerConfig {
+        if let override {
+            return override
+        }
+        for key in ["ANALYZER_CONFIG_JSON", "TEST_RUNNER_ANALYZER_CONFIG_JSON"] {
+            guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                continue
+            }
+            let data: Data
+            if raw.hasPrefix("{") {
+                data = Data(raw.utf8)
+            } else {
+                let fileURL = URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
+                data = try Data(contentsOf: fileURL)
+            }
+            return try AnalyzerConfig.decodeJSON(from: data)
+        }
+        return .default
+    }
+
+    static func makeAnalyzerInput(
+        videoURL: URL,
+        groundTruth: VideoGroundTruth,
+        config: AnalyzerConfig = .default
+    ) -> VideoAnalyzer.Input {
+        VideoAnalyzer.Input(
+            videoURL: videoURL,
+            startPointNormalized: CGPoint(x: groundTruth.startPoint.x, y: groundTruth.startPoint.y),
+            club: groundTruth.club,
+            interFrameYieldNanoseconds: 0,
+            config: config
         )
-    )
-    func runVideoRegressionBenchmark() async throws {
-        let videoDir = Self.resolveVideoDirectoryURL()
+    }
+
+    static func runVideoRegressionBenchmark(
+        videoDirectoryURL: URL? = nil,
+        configOverride: AnalyzerConfig? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) async throws {
+        let videoDir = videoDirectoryURL ?? Self.resolveVideoDirectoryURL(environment: environment)
         let videoURLs = Self.discoverVideoURLs(in: videoDir)
-        #expect(!videoURLs.isEmpty)
+        // 動画が無い場合は「評価動画なし（スキップ）」を明示して終了する（成功と誤認させない）
+        guard !videoURLs.isEmpty else {
+            Self.reportSkippedBecauseNoVideos(directoryURL: videoDir)
+            return
+        }
+
+        let config = try Self.resolveAnalyzerConfig(environment: environment, override: configOverride)
+        if config != .default {
+            print("⚙️ [VideoRegressionTests] Using overridden AnalyzerConfig")
+        }
 
         let analyzer = VideoAnalyzer()
         let decoder = JSONDecoder()
@@ -438,12 +483,7 @@ struct VideoRegressionTests {
             let jsonData = try Data(contentsOf: jsonURL)
             let gt = try decoder.decode(VideoGroundTruth.self, from: jsonData)
 
-            let input = VideoAnalyzer.Input(
-                videoURL: videoURL,
-                startPointNormalized: CGPoint(x: gt.startPoint.x, y: gt.startPoint.y),
-                club: gt.club,
-                interFrameYieldNanoseconds: 0
-            )
+            let input = Self.makeAnalyzerInput(videoURL: videoURL, groundTruth: gt, config: config)
             let output = try await analyzer.analyze(input)
             let eval = Self.evaluateSingleCase(
                 videoName: videoURL.lastPathComponent,
@@ -467,9 +507,24 @@ struct VideoRegressionTests {
             cases: evaluations,
             summaries: [allSummary, tuneSummary, evalSummary]
         )
-        let csvURL = try Self.writeCSVReport(csvContent: csv, preferredDirectoryURL: videoDir)
+        let csvURL = try Self.writeCSVReport(
+            csvContent: csv,
+            preferredDirectoryURL: videoDir,
+            environment: environment
+        )
         print("📊 [VideoRegressionTests] CSV report written to: \(csvURL.path)")
         #expect(FileManager.default.fileExists(atPath: csvURL.path))
+
+        // eval split のみをベースラインと比較する（UPDATE_BASELINE=1 なら更新）
+        try Self.processBaseline(
+            evalSummary: evalSummary,
+            videoDirectoryURL: videoDir,
+            environment: environment
+        )
+    }
+
+    @Test func runVideoRegressionBenchmark() async throws {
+        try await Self.runVideoRegressionBenchmark()
     }
 
     @Test func groundTruthDecodingMetricsCalculationAndCSVExport() throws {

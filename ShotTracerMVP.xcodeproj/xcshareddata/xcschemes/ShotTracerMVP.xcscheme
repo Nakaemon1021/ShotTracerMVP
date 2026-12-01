@@ -47,6 +47,16 @@
             value = "$(TEST_VIDEO_CSV_PATH)"
             isEnabled = "YES">
          </EnvironmentVariable>
+         <EnvironmentVariable
+            key = "UPDATE_BASELINE"
+            value = "$(UPDATE_BASELINE)"
+            isEnabled = "YES">
+         </EnvironmentVariable>
+         <EnvironmentVariable
+            key = "ANALYZER_CONFIG_JSON"
+            value = "$(ANALYZER_CONFIG_JSON)"
+            isEnabled = "YES">
+         </EnvironmentVariable>
       </EnvironmentVariables>
       <Testables>
          <TestableReference

@@ -28,17 +28,20 @@ nonisolated struct VideoAnalyzer {
         let startPointNormalized: CGPoint
         let club: String
         var interFrameYieldNanoseconds: UInt64 = 0
+        var config: AnalyzerConfig = .default
 
         init(
             videoURL: URL,
             startPointNormalized: CGPoint,
             club: String,
-            interFrameYieldNanoseconds: UInt64 = 0
+            interFrameYieldNanoseconds: UInt64 = 0,
+            config: AnalyzerConfig = .default
         ) {
             self.videoURL = videoURL
             self.startPointNormalized = startPointNormalized
             self.club = club
             self.interFrameYieldNanoseconds = interFrameYieldNanoseconds
+            self.config = config
         }
     }
 
@@ -90,11 +93,16 @@ nonisolated struct VideoAnalyzer {
     }
 
     nonisolated struct ImpactBurstGate: Sendable {
+        let config: AnalyzerConfig.Burst
         private(set) var burstUntil: CMTime = .invalid
         private(set) var canTriggerOriginBurst: Bool = true
         private(set) var canTriggerTrackerBurst: Bool = false
         private var originStableFrames: Int = 0
         private var trackerStableFrames: Int = 0
+
+        init(config: AnalyzerConfig.Burst = .default) {
+            self.config = config
+        }
 
         func isBurstActive(at time: CMTime) -> Bool {
             burstUntil.isValid && CMTimeCompare(time, burstUntil) <= 0
@@ -121,29 +129,29 @@ nonisolated struct VideoAnalyzer {
                 return false
             }
 
-            if originColorDiff < 0.007 {
+            if originColorDiff < config.originStableColorDiff {
                 originStableFrames += 1
-                if originStableFrames >= 2 {
+                if originStableFrames >= config.originStableFramesRequired {
                     canTriggerOriginBurst = true
                 }
             } else {
                 originStableFrames = 0
             }
 
-            if hasTrackerColorSample && trackerColorDiff < 0.025 {
+            if hasTrackerColorSample && trackerColorDiff < config.trackerStableColorDiff {
                 trackerStableFrames += 1
-                if trackerStableFrames >= 4 {
+                if trackerStableFrames >= config.trackerStableFramesRequired {
                     canTriggerTrackerBurst = true
                 }
             } else {
                 trackerStableFrames = 0
             }
 
-            let shouldTriggerOrigin = canTriggerOriginBurst && originColorDiff >= 0.010
+            let shouldTriggerOrigin = canTriggerOriginBurst && originColorDiff >= config.originTriggerColorDiff
             let shouldTriggerTracker =
                 canTriggerTrackerBurst &&
                 hasTrackerColorSample &&
-                trackerColorDiff >= 0.08
+                trackerColorDiff >= config.trackerTriggerColorDiff
 
             guard shouldTriggerOrigin || shouldTriggerTracker else {
                 return false
@@ -184,19 +192,26 @@ nonisolated struct VideoAnalyzer {
     }
 
     nonisolated struct BallCoreMonitor: Sendable {
+        let config: AnalyzerConfig.BallCore
         private(set) var isInitialized: Bool = false
         private(set) var coreCenterX: Int = 22
         private(set) var coreCenterY: Int = 22
-        private(set) var initialBallContrast: Float = 0.20
+        private(set) var initialBallContrast: Float
         private var initialGrid: BallCoreGrid?
         private var cleanRingGrid: BallCoreGrid?
-        private var baselineCoreDiff: Float = 0.008
+        private var baselineCoreDiff: Float
         private(set) var stablePresentFrames: Int = 0
         private var wasMissingPrevFrame: Bool = false
         private(set) var consecutiveMissingFrames: Int = 0
         private(set) var consecutiveMissingStationaryFrames: Int = 0
         private var transientRingTransitAllowance: Int = 0
         private(set) var lastIntactPts: CMTime = .invalid
+
+        init(config: AnalyzerConfig.BallCore = .default) {
+            self.config = config
+            self.initialBallContrast = config.initialBallContrast
+            self.baselineCoreDiff = config.initialBaselineCoreDiff
+        }
 
         mutating func evaluate(
             grid: BallCoreGrid,
@@ -207,12 +222,15 @@ nonisolated struct VideoAnalyzer {
                 var bestCX = n / 2
                 var bestCY = n / 2
                 var bestScore: Float = -Float.infinity
-                var bestContrast: Float = 0.15
+                var bestContrast: Float = config.fallbackInitialContrast
+                let margin = config.centerSearchMargin
+                let ringOuter = config.ringOuterCheb
+                let ringInner = config.ringInnerCheb
 
-                for cy in 12...(n - 13) {
-                    for cx in 12...(n - 13) {
+                for cy in margin...(n - margin - 1) {
+                    for cx in margin...(n - margin - 1) {
                         let dist = hypot(Float(cx - n / 2), Float(cy - n / 2))
-                        guard dist <= 11.0 else { continue }
+                        guard dist <= config.centerSearchMaxDistance else { continue }
 
                         var cR: Float = 0, cG: Float = 0, cB: Float = 0, cL: Float = 0
                         var cCount: Float = 0
@@ -227,10 +245,10 @@ nonisolated struct VideoAnalyzer {
 
                         var rR: Float = 0, rG: Float = 0, rB: Float = 0, rL: Float = 0
                         var rCount: Float = 0
-                        for dy in -8...8 {
-                            for dx in -8...8 {
+                        for dy in -ringOuter...ringOuter {
+                            for dx in -ringOuter...ringOuter {
                                 let cheb = max(abs(dx), abs(dy))
-                                guard cheb >= 6 && cheb <= 8 else { continue }
+                                guard cheb >= ringInner && cheb <= ringOuter else { continue }
                                 let px = grid.pixel(x: cx + dx, y: cy + dy)
                                 rR += px.r; rG += px.g; rB += px.b; rL += px.luma
                                 rCount += 1
@@ -240,12 +258,15 @@ nonisolated struct VideoAnalyzer {
 
                         let colorDiff = (abs(cR - rR) + abs(cG - rG) + abs(cB - rB)) / 3.0
                         let brightDiff = max(0.0, cL - rL)
-                        let score = colorDiff + brightDiff * 0.65 - dist * 1.4
+                        let score = colorDiff + brightDiff * config.scoreBrightWeight - dist * config.scoreDistancePenalty
                         if score > bestScore {
                             bestScore = score
                             bestCX = cx
                             bestCY = cy
-                            bestContrast = max(0.08, (colorDiff + brightDiff * 0.5) / 255.0)
+                            bestContrast = max(
+                                config.minDetectedContrast,
+                                (colorDiff + brightDiff * config.contrastBrightWeight) / 255.0
+                            )
                         }
                     }
                 }
@@ -261,7 +282,10 @@ nonisolated struct VideoAnalyzer {
                 return BallCoreEvaluation(
                     minCoreDiff: 0.0,
                     trimmedRingDiff: 0.0,
-                    coreGoneThreshold: max(0.042, min(0.095, bestContrast * 0.22)),
+                    coreGoneThreshold: max(
+                        config.coreGoneMin,
+                        min(config.coreGoneMax, bestContrast * config.coreGoneContrastRatio)
+                    ),
                     isCoreMissingNow: false,
                     isBackgroundStationary: true,
                     didJustVanish: false,
@@ -274,7 +298,7 @@ nonisolated struct VideoAnalyzer {
                 return BallCoreEvaluation(
                     minCoreDiff: 0.0,
                     trimmedRingDiff: 0.0,
-                    coreGoneThreshold: 0.06,
+                    coreGoneThreshold: config.fallbackCoreGoneThreshold,
                     isCoreMissingNow: false,
                     isBackgroundStationary: true,
                     didJustVanish: false,
@@ -283,12 +307,13 @@ nonisolated struct VideoAnalyzer {
                 )
             }
 
-            // 1. ±4セル（カメラ微振動許容）での 7x7 ボールコアテンプレート最小SAD
+            // 1. ±templateShiftRangeセル（カメラ微振動許容）での 7x7 ボールコアテンプレート最小SAD
+            let shiftRange = config.templateShiftRange
             var minCoreDiff: Float = Float.infinity
-            for shiftY in -4...4 {
+            for shiftY in -shiftRange...shiftRange {
                 let targetCY = coreCenterY + shiftY
                 guard targetCY - 3 >= 0 && targetCY + 3 < n else { continue }
-                for shiftX in -4...4 {
+                for shiftX in -shiftRange...shiftRange {
                     let targetCX = coreCenterX + shiftX
                     guard targetCX - 3 >= 0 && targetCX + 3 < n else { continue }
                     var sadSum: Float = 0.0
@@ -306,13 +331,13 @@ nonisolated struct VideoAnalyzer {
                 }
             }
 
-            // 2. 外周リング（ボール中心から距離14セル以上）の下位60%トリム平均差分
+            // 2. 外周リング（ボール中心から距離 ringMinCheb セル以上）の下位トリム平均差分
             var ringDiffs: [Float] = []
             ringDiffs.reserveCapacity(800)
             for y in stride(from: 0, to: n, by: 2) {
                 for x in stride(from: 0, to: n, by: 2) {
                     let cheb = max(abs(x - coreCenterX), abs(y - coreCenterY))
-                    guard cheb >= 14 else { continue }
+                    guard cheb >= config.ringMinCheb else { continue }
                     let curPx = grid.pixel(x: x, y: y)
                     let r1 = ringRef.pixel(x: x, y: y)
                     let r0 = initGrid.pixel(x: x, y: y)
@@ -322,30 +347,45 @@ nonisolated struct VideoAnalyzer {
                 }
             }
             ringDiffs.sort()
-            let trimCount = max(1, Int(Float(ringDiffs.count) * 0.60))
+            let trimCount = max(1, Int(Float(ringDiffs.count) * config.ringTrimRatio))
             var ringSum: Float = 0.0
             for i in 0..<trimCount { ringSum += ringDiffs[i] }
             let trimmedRingDiff = ringSum / Float(trimCount)
 
             let coreGoneThreshold = max(
-                0.042,
-                min(0.095, max(baselineCoreDiff * 3.2, initialBallContrast * 0.22))
+                config.coreGoneMin,
+                min(
+                    config.coreGoneMax,
+                    max(
+                        baselineCoreDiff * config.coreGoneBaselineMultiplier,
+                        initialBallContrast * config.coreGoneContrastRatio
+                    )
+                )
             )
 
-            let isCoreIntact = minCoreDiff < coreGoneThreshold * 0.78
+            let isCoreIntact = minCoreDiff < coreGoneThreshold * config.coreIntactRatio
             if isCoreIntact {
-                baselineCoreDiff = min(0.025, max(0.005, baselineCoreDiff * 0.85 + minCoreDiff * 0.15))
+                baselineCoreDiff = min(
+                    config.baselineMax,
+                    max(
+                        config.baselineMin,
+                        baselineCoreDiff * config.baselineKeep + minCoreDiff * config.baselineUpdate
+                    )
+                )
                 stablePresentFrames += 1
                 lastIntactPts = presentationTime
-                if trimmedRingDiff < 0.022 && stablePresentFrames.isMultiple(of: 8) {
+                if trimmedRingDiff < config.cleanRingMaxDiff &&
+                    stablePresentFrames.isMultiple(of: config.cleanRingRefreshInterval) {
                     cleanRingGrid = grid
                 }
             }
 
-            let isCoreMissingNow = (stablePresentFrames >= 5) && (minCoreDiff >= coreGoneThreshold)
+            let isCoreMissingNow =
+                (stablePresentFrames >= config.minStablePresentFrames) &&
+                (minCoreDiff >= coreGoneThreshold)
             let isBackgroundStationary =
-                trimmedRingDiff < 0.048 &&
-                minCoreDiff >= max(trimmedRingDiff * 1.75, coreGoneThreshold)
+                trimmedRingDiff < config.backgroundStationaryRingDiff &&
+                minCoreDiff >= max(trimmedRingDiff * config.backgroundStationaryCoreRatio, coreGoneThreshold)
 
             let didJustVanish = isCoreMissingNow && !wasMissingPrevFrame
             wasMissingPrevFrame = isCoreMissingNow
@@ -354,8 +394,9 @@ nonisolated struct VideoAnalyzer {
                 consecutiveMissingFrames += 1
                 if isBackgroundStationary {
                     consecutiveMissingStationaryFrames += 1
-                    transientRingTransitAllowance = 1
-                } else if consecutiveMissingFrames <= 2 || transientRingTransitAllowance > 0 {
+                    transientRingTransitAllowance = config.transientAllowanceFrames
+                } else if consecutiveMissingFrames <= config.transientMissingFramesAllowed ||
+                            transientRingTransitAllowance > 0 {
                     transientRingTransitAllowance = max(0, transientRingTransitAllowance - 1)
                 } else {
                     consecutiveMissingStationaryFrames = 0
@@ -366,7 +407,7 @@ nonisolated struct VideoAnalyzer {
                 transientRingTransitAllowance = 0
             }
 
-            let isConfirmedDisappearance = consecutiveMissingStationaryFrames >= 6
+            let isConfirmedDisappearance = consecutiveMissingStationaryFrames >= config.confirmedDisappearanceFrames
 
             return BallCoreEvaluation(
                 minCoreDiff: minCoreDiff,
@@ -501,7 +542,8 @@ nonisolated struct VideoAnalyzer {
     private static func makeBallCoreGrid(
         from pixelBuffer: CVPixelBuffer,
         in visionRect: CGRect,
-        orientation: CGImagePropertyOrientation = .up
+        orientation: CGImagePropertyOrientation = .up,
+        config: AnalyzerConfig.BallCore = .default
     ) -> BallCoreGrid? {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
@@ -511,7 +553,8 @@ nonisolated struct VideoAnalyzer {
         let imageHeight = CVPixelBufferGetHeight(pixelBuffer)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
         let clampedRect = visionRect.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
-        guard clampedRect.width > 0.005, clampedRect.height > 0.005 else { return nil }
+        guard clampedRect.width > CGFloat(config.minGridRectSpan),
+              clampedRect.height > CGFloat(config.minGridRectSpan) else { return nil }
 
         let n = BallCoreGrid.size
         var rgb = [UInt8](repeating: 0, count: n * n * 3)
@@ -541,7 +584,8 @@ nonisolated struct VideoAnalyzer {
         in pixelBuffer: CVPixelBuffer,
         request: VNCoreMLRequest?,
         orientation: CGImagePropertyOrientation = .up,
-        searchBox: CGRect
+        searchBox: CGRect,
+        config: AnalyzerConfig.Flight = .default
     ) -> CoreMLFlightDetection {
         guard let request else {
             return CoreMLFlightDetection(
@@ -563,8 +607,9 @@ nonisolated struct VideoAnalyzer {
             )
         }
 
+        let searchInset = CGFloat(config.searchBoxInset)
         let acceptedSearchBox = searchBox
-            .insetBy(dx: -0.02, dy: -0.02)
+            .insetBy(dx: -searchInset, dy: -searchInset)
             .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
 
         let observations = request.results as? [VNRecognizedObjectObservation] ?? []
@@ -597,7 +642,7 @@ nonisolated struct VideoAnalyzer {
                 continue
             }
 
-            guard golfBallLabel.confidence >= 0.25 else {
+            guard golfBallLabel.confidence >= config.coreMLMinConfidence else {
                 diagnostics.append(
                     "🤖 CORE ML REJECTED reason:low-confidence label:\(golfBallLabel.identifier) confidence:\(golfBallLabel.confidence)"
                 )
@@ -673,7 +718,8 @@ nonisolated struct VideoAnalyzer {
         comparedTo reference: LumaFrame,
         current: LumaFrame,
         in searchRect: CGRect,
-        originVisionPoint: CGPoint? = nil
+        originVisionPoint: CGPoint? = nil,
+        config: AnalyzerConfig.Flight = .default
     ) -> CGRect? {
         guard reference.width == current.width,
               reference.height == current.height else {
@@ -682,18 +728,20 @@ nonisolated struct VideoAnalyzer {
 
         let width = current.width
         let height = current.height
-        let minimumComponentPixels = 3
-        let maximumComponentPixels = 140
+        let minimumComponentPixels = config.blobMinPixels
+        let maximumComponentPixels = config.blobMaxPixelsBright
 
-        // 順光〜暗背景での明色ボール／ブラー軌跡に加え、逆光（明るい空背景 ref >= 175）での黒シルエット飛球も極性別に検出する
+        // 順光〜暗背景での明色ボール／ブラー軌跡に加え、逆光（明るい空背景 ref >= blobSilhouetteReferenceMin）での黒シルエット飛球も極性別に検出する
         func signalPolarityAndDelta(ref: UInt8, cur: UInt8) -> (polarity: Int8, delta: Int) {
             let r = Int(ref)
             let c = Int(cur)
-            let posThreshold = r < 95 ? 16 : 22
+            let posThreshold = r < config.blobDarkReferenceLimit
+                ? config.blobPositiveThresholdDark
+                : config.blobPositiveThresholdBright
             if c - r >= posThreshold {
                 return (1, c - r)
             }
-            if r >= 175 && r - c >= 22 {
+            if r >= config.blobSilhouetteReferenceMin && r - c >= config.blobSilhouetteDropThreshold {
                 return (-1, r - c)
             }
             return (0, 0)
@@ -754,9 +802,13 @@ nonisolated struct VideoAnalyzer {
 
             let compCols = maxX - minX + 1
             let compRows = maxY - minY + 1
-            let maxPixelsForPolarity = seed.polarity > 0 ? maximumComponentPixels : 56
-            let maxColsForPolarity = seed.polarity > 0 ? max(6, width / 4) : 8
-            let maxRowsForPolarity = seed.polarity > 0 ? max(10, height / 3) : 14
+            let maxPixelsForPolarity = seed.polarity > 0 ? maximumComponentPixels : config.blobMaxPixelsSilhouette
+            let maxColsForPolarity = seed.polarity > 0
+                ? max(config.blobBrightMaxColsMin, width / config.blobBrightMaxColsDivisor)
+                : config.blobSilhouetteMaxCols
+            let maxRowsForPolarity = seed.polarity > 0
+                ? max(config.blobBrightMaxRowsMin, height / config.blobBrightMaxRowsDivisor)
+                : config.blobSilhouetteMaxRows
             guard count >= minimumComponentPixels,
                   count <= maxPixelsForPolarity,
                   compCols <= maxColsForPolarity,
@@ -764,8 +816,8 @@ nonisolated struct VideoAnalyzer {
                 continue
             }
 
-            let paddingX = searchRect.width * 0.02
-            let paddingY = searchRect.height * 0.02
+            let paddingX = searchRect.width * CGFloat(config.blobPaddingRatio)
+            let paddingY = searchRect.height * CGFloat(config.blobPaddingRatio)
             let candidateRect = CGRect(
                 x: searchRect.minX + CGFloat(minX) / CGFloat(width) * searchRect.width - paddingX,
                 y: searchRect.maxY - CGFloat(maxY + 1) / CGFloat(height) * searchRect.height - paddingY,
@@ -776,14 +828,14 @@ nonisolated struct VideoAnalyzer {
             if let origin = originVisionPoint {
                 let dyUp = candidateRect.midY - origin.y
                 let dxAbs = abs(candidateRect.midX - origin.x)
-                guard dyUp >= 0.055,
-                      dyUp <= 0.46,
-                      dxAbs <= max(0.032, dyUp * 0.28) else {
+                guard dyUp >= CGFloat(config.blobCorridorMinDy),
+                      dyUp <= CGFloat(config.blobCorridorMaxDy),
+                      dxAbs <= max(CGFloat(config.blobCorridorDxMin), dyUp * CGFloat(config.blobCorridorDxFactor)) else {
                     continue
                 }
             }
 
-            let score = Float(peakDelta) * 1.5 + Float(min(count, 32))
+            let score = Float(peakDelta) * config.blobScorePeakWeight + Float(min(count, config.blobScoreCountCap))
             if bestComponent == nil || score > bestComponent!.score {
                 bestComponent = (score, candidateRect)
             }
@@ -801,7 +853,8 @@ nonisolated struct VideoAnalyzer {
         lastStationaryPts: CMTime,
         lastOriginIntactPts: CMTime,
         estimatedStep: CMTime,
-        firstTimestamp: Double?
+        firstTimestamp: Double?,
+        config: AnalyzerConfig.ShotSamples = .default
     ) -> (samples: [TimedPoint], shotTime: Double) {
         var acceptedFlightSamples: [TimedPoint] = []
         var firstAcceptedOriginalIndex: Int? = nil
@@ -811,7 +864,7 @@ nonisolated struct VideoAnalyzer {
             let pt = sample.point
             let dy = lastRawPt.y - pt.y
             let dx = abs(pt.x - lastRawPt.x)
-            if dy > 0.002 && pt.y >= terminalPoint.y && dx < dy * 5.0 {
+            if dy > CGFloat(config.minDy) && pt.y >= terminalPoint.y && dx < dy * CGFloat(config.dxRatio) {
                 if firstAcceptedOriginalIndex == nil {
                     firstAcceptedOriginalIndex = idx
                 }
@@ -829,7 +882,7 @@ nonisolated struct VideoAnalyzer {
         if terminalPts.isValid {
             let finalDy = lastRawPt.y - terminalPoint.y
             let finalDx = abs(terminalPoint.x - lastRawPt.x)
-            if finalDy > 0.002 && finalDx < finalDy * 5.0 {
+            if finalDy > CGFloat(config.minDy) && finalDx < finalDy * CGFloat(config.dxRatio) {
                 let filtered = CGPoint(
                     x: startPt.x + (terminalPoint.x - startPt.x) * filterRate,
                     y: terminalPoint.y
@@ -848,19 +901,19 @@ nonisolated struct VideoAnalyzer {
         if let firstIdx = firstAcceptedOriginalIndex, firstIdx > 0 {
             let prevPts = recentSamples[firstIdx - 1].presentationTime
             let dt = CMTimeGetSeconds(CMTimeSubtract(firstFlightPts, prevPts))
-            if dt >= 0.001 && dt <= 0.12 {
+            if dt >= config.startGapMin && dt <= config.startGapMax {
                 startSamplePts = prevPts
             }
         }
         if startSamplePts == nil, lastStationaryPts.isValid {
             let dt = CMTimeGetSeconds(CMTimeSubtract(firstFlightPts, lastStationaryPts))
-            if dt >= 0.001 && dt <= 0.12 {
+            if dt >= config.startGapMin && dt <= config.startGapMax {
                 startSamplePts = lastStationaryPts
             }
         }
         if startSamplePts == nil, lastOriginIntactPts.isValid {
             let dt = CMTimeGetSeconds(CMTimeSubtract(firstFlightPts, lastOriginIntactPts))
-            if dt >= 0.001 && dt <= 0.20 {
+            if dt >= config.startGapMin && dt <= config.originIntactGapMax {
                 startSamplePts = lastOriginIntactPts
             }
         }
@@ -920,10 +973,22 @@ nonisolated struct VideoAnalyzer {
             await onMetadataLoaded(effectiveNominalFPS, orientedSize)
         }
 
-        let boxWidth: CGFloat = orientedSize.height > orientedSize.width ? 0.06 : 0.05
+        let config = input.config
+        let samplingConfig = config.sampling
+        let geometryConfig = config.geometry
+        let burstConfig = config.burst
+        let ballCoreConfig = config.ballCore
+        let launchConfig = config.launch
+        let flightConfig = config.flight
+        let trackingConfig = config.tracking
+        let shotSamplesConfig = config.shotSamples
+
+        let boxWidth: CGFloat = orientedSize.height > orientedSize.width
+            ? CGFloat(geometryConfig.portraitBoxWidth)
+            : CGFloat(geometryConfig.landscapeBoxWidth)
         let boxHeight: CGFloat = orientedSize.height > orientedSize.width
             ? boxWidth * (orientedSize.width / max(orientedSize.height, 1.0))
-            : 0.05
+            : CGFloat(geometryConfig.landscapeBoxHeight)
         let rawVisionBBox = CGRect(
             x: initialPoint.x - boxWidth / 2,
             y: (1.0 - initialPoint.y) - boxHeight / 2,
@@ -934,16 +999,20 @@ nonisolated struct VideoAnalyzer {
 
         var currentObservation: VNDetectedObjectObservation? = VNDetectedObjectObservation(boundingBox: visionBBox)
         var sequenceHandler = VNSequenceRequestHandler()
-        let maximumBallBoxWidth = visionBBox.width * 2.5
-        let maximumBallBoxHeight = max(visionBBox.height * 2.5, 0.125)
+        let maximumBallBoxWidth = visionBBox.width * CGFloat(geometryConfig.maxBallBoxScale)
+        let maximumBallBoxHeight = max(
+            visionBBox.height * CGFloat(geometryConfig.maxBallBoxScale),
+            CGFloat(geometryConfig.maxBallBoxHeightFloor)
+        )
         let originVisionPt = CGPoint(x: initialPoint.x, y: 1.0 - initialPoint.y)
         let orientedAspect = orientedSize.width / max(orientedSize.height, 1.0)
+        let coreSpan = CGFloat(geometryConfig.coreSpan)
         let coreSpanX: CGFloat = orientedSize.width >= orientedSize.height
-            ? 0.042
-            : (0.042 / max(orientedAspect, 0.25))
+            ? coreSpan
+            : (coreSpan / max(orientedAspect, CGFloat(geometryConfig.coreSpanMinAspect)))
         let coreSpanY: CGFloat = orientedSize.width >= orientedSize.height
-            ? (0.042 * orientedAspect)
-            : 0.042
+            ? (coreSpan * orientedAspect)
+            : coreSpan
         let ballCoreMonitorRect = CGRect(
             x: originVisionPt.x - coreSpanX / 2,
             y: originVisionPt.y - coreSpanY / 2,
@@ -952,10 +1021,10 @@ nonisolated struct VideoAnalyzer {
         ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
 
         let flightSearchBox = CGRect(
-            x: visionBBox.midX - 0.12,
-            y: visionBBox.maxY + 0.04,
-            width: 0.24,
-            height: 0.56
+            x: visionBBox.midX - CGFloat(geometryConfig.flightSearchHalfWidth),
+            y: visionBBox.maxY + CGFloat(geometryConfig.flightSearchTopOffset),
+            width: CGFloat(geometryConfig.flightSearchWidth),
+            height: CGFloat(geometryConfig.flightSearchHeight)
         ).intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
 
         let reader = try AVAssetReader(asset: asset)
@@ -986,9 +1055,9 @@ nonisolated struct VideoAnalyzer {
         var postImpactValidPointCount = 0
         var shouldFinishPostImpactTracking = false
 
-        let maxInvalidTrackingFrames = 3
-        let maxPostImpactTrackingFrames = 6
-        let requiredPostImpactValidPoints = 3
+        let maxInvalidTrackingFrames = trackingConfig.maxInvalidTrackingFrames
+        let maxPostImpactTrackingFrames = trackingConfig.maxPostImpactTrackingFrames
+        let requiredPostImpactValidPoints = trackingConfig.requiredPostImpactValidPoints
 
         var lastCenter = initialPoint
         var lastCenterPts = CMTime.invalid
@@ -1010,18 +1079,18 @@ nonisolated struct VideoAnalyzer {
         var frozenAwayStartedAt: Double?
         var launchCandidateStartedAt: Double?
 
-        let requiredOriginChangedFrames = 3
-        let requiredUpwardMoveFrames = 3
-        let analysisFrameInterval = CMTime(value: 1, timescale: 30)
-        let requiredOriginChangeDuration = 0.06
-        let maximumLaunchCandidateAge = 0.25
-        let requiredFrozenAwayDuration = 0.10
-        let impactBurstDuration = CMTime(value: 3, timescale: 10)
+        let requiredOriginChangedFrames = launchConfig.requiredOriginChangedFrames
+        let requiredUpwardMoveFrames = launchConfig.requiredUpwardMoveFrames
+        let analysisFrameInterval = samplingConfig.analysisFrameInterval
+        let requiredOriginChangeDuration = launchConfig.requiredOriginChangeDuration
+        let maximumLaunchCandidateAge = launchConfig.maximumLaunchCandidateAge
+        let requiredFrozenAwayDuration = launchConfig.requiredFrozenAwayDuration
+        let impactBurstDuration = burstConfig.impactBurstDuration
 
         var lastVisionTimestamp = CMTime.invalid
-        var burstGate = ImpactBurstGate()
-        var ballCoreMonitor = BallCoreMonitor()
-        var baselineVisionConfidence: VNConfidence = 0.78
+        var burstGate = ImpactBurstGate(config: burstConfig)
+        var ballCoreMonitor = BallCoreMonitor(config: ballCoreConfig)
+        var baselineVisionConfidence: VNConfidence = trackingConfig.initialBaselineConfidence
         var isFlightSearchActive = false
         var flightReferenceFrame: LumaFrame?
         var rollingPreImpactFrames: [LumaFrame] = []
@@ -1054,12 +1123,12 @@ nonisolated struct VideoAnalyzer {
                     currentPts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
                     let isCoreVanishBurst =
                         ballCoreMonitor.consecutiveMissingFrames > 0 &&
-                        ballCoreMonitor.consecutiveMissingFrames <= 12
+                        ballCoreMonitor.consecutiveMissingFrames <= samplingConfig.coreVanishBurstMaxMissingFrames
                     let activeThermalState = ProcessInfo.processInfo.thermalState
                     let effectiveAnalysisInterval: CMTime = {
                         switch activeThermalState {
-                        case .serious: return CMTime(value: 1, timescale: 15)
-                        case .critical: return CMTime(value: 1, timescale: 10)
+                        case .serious: return samplingConfig.seriousThermalInterval
+                        case .critical: return samplingConfig.criticalThermalInterval
                         default: return analysisFrameInterval
                         }
                     }()
@@ -1081,7 +1150,8 @@ nonisolated struct VideoAnalyzer {
                         if let coreGrid = Self.makeBallCoreGrid(
                             from: pixelBuffer,
                             in: ballCoreMonitorRect,
-                            orientation: videoOrientation
+                            orientation: videoOrientation,
+                            config: ballCoreConfig
                         ) {
                             let eval = ballCoreMonitor.evaluate(grid: coreGrid, at: presentationTime)
                             latestBallCoreEval = eval
@@ -1103,16 +1173,17 @@ nonisolated struct VideoAnalyzer {
 
                         if !(latestBallCoreEval?.isCoreMissingNow ?? false) {
                             flightRefUpdateCounter += 1
-                            if flightReferenceFrame == nil || flightRefUpdateCounter.isMultiple(of: 3) {
+                            if flightReferenceFrame == nil ||
+                                flightRefUpdateCounter.isMultiple(of: samplingConfig.referenceRefreshInterval) {
                                 if let freshLuma = Self.makeLumaFrame(
                                     from: pixelBuffer,
                                     in: flightSearchBox,
                                     orientation: videoOrientation,
-                                    width: 112,
-                                    height: 192
+                                    width: samplingConfig.flightLumaWidth,
+                                    height: samplingConfig.flightLumaHeight
                                 ) {
                                     rollingPreImpactFrames.append(freshLuma)
-                                    if rollingPreImpactFrames.count > 3 {
+                                    if rollingPreImpactFrames.count > samplingConfig.rollingReferenceFrameCount {
                                         rollingPreImpactFrames.removeFirst()
                                     }
                                     flightReferenceFrame = rollingPreImpactFrames.first
@@ -1154,16 +1225,18 @@ nonisolated struct VideoAnalyzer {
                                     color1: currOriginColor,
                                     color2: refColor
                                 )
-                                if originColorDiff < 0.010 && !(latestBallCoreEval?.isCoreMissingNow ?? false) {
+                                if originColorDiff < launchConfig.originChangedColorDiff &&
+                                    !(latestBallCoreEval?.isCoreMissingNow ?? false) {
                                     lastOriginIntactPts = presentationTime
                                 }
                             }
                         }
                         if let result = observationResult {
                             if !(latestBallCoreEval?.isCoreMissingNow ?? false),
-                               result.confidence >= 0.45 {
+                               result.confidence >= trackingConfig.baselineUpdateMinConfidence {
                                 baselineVisionConfidence =
-                                    baselineVisionConfidence * 0.88 + result.confidence * 0.12
+                                    baselineVisionConfidence * trackingConfig.baselineEMAKeep +
+                                    result.confidence * trackingConfig.baselineEMANew
                             }
                             if let currTrackerColor = Self.getAverageColor(
                                 from: pixelBuffer,
@@ -1183,7 +1256,7 @@ nonisolated struct VideoAnalyzer {
 
                         let effectiveOriginDiffForBurst = max(
                             originColorDiff,
-                            (latestBallCoreEval?.isCoreMissingNow ?? false) ? 0.025 : 0.0
+                            (latestBallCoreEval?.isCoreMissingNow ?? false) ? launchConfig.coreMissingOriginDiff : 0.0
                         )
                         if burstGate.evaluate(
                             at: presentationTime,
@@ -1199,7 +1272,7 @@ nonisolated struct VideoAnalyzer {
 
                         let isCoreSearchWindowActive =
                             (latestBallCoreEval?.isCoreMissingNow ?? false) &&
-                            ballCoreMonitor.consecutiveMissingFrames <= 10
+                            ballCoreMonitor.consecutiveMissingFrames <= samplingConfig.coreSearchWindowMaxMissingFrames
                         let isImpactBurstActive =
                             burstGate.isBurstActive(at: presentationTime) ||
                             isCoreSearchWindowActive
@@ -1217,13 +1290,14 @@ nonisolated struct VideoAnalyzer {
                                 in: pixelBuffer,
                                 request: flightCoreMLRequest,
                                 orientation: videoOrientation,
-                                searchBox: flightSearchBox
+                                searchBox: flightSearchBox,
+                                config: flightConfig
                             )
 
                             if lastCoreMLDiagnosticTimestamp == .invalid ||
                                 CMTimeCompare(
                                     CMTimeSubtract(presentationTime, lastCoreMLDiagnosticTimestamp),
-                                    CMTime(value: 1, timescale: 10)
+                                    samplingConfig.coreMLDiagnosticInterval
                                 ) >= 0 {
                                 frameLogs.append(contentsOf: coreMLDetection.diagnostics)
                                 lastCoreMLDiagnosticTimestamp = presentationTime
@@ -1240,14 +1314,15 @@ nonisolated struct VideoAnalyzer {
                                           from: pixelBuffer,
                                           in: flightSearchBox,
                                           orientation: videoOrientation,
-                                          width: 112,
-                                          height: 192
+                                          width: samplingConfig.flightLumaWidth,
+                                          height: samplingConfig.flightLumaHeight
                                       ),
                                       let motionCandidate = Self.movingBlob(
                                           comparedTo: reference,
                                           current: current,
                                           in: flightSearchBox,
-                                          originVisionPoint: originVisionPt
+                                          originVisionPoint: originVisionPt,
+                                          config: flightConfig
                                       ) {
                                 proposedFlightCandidate = (motionCandidate, "DIFF", nil)
                             }
@@ -1262,14 +1337,17 @@ nonisolated struct VideoAnalyzer {
                                 let dyUpFromOrigin = initialPoint.y - candScreenPt.y
                                 let dxAbsFromOrigin = abs(candScreenPt.x - initialPoint.x)
                                 let isWithinLaunchCorridor =
-                                    dyUpFromOrigin >= 0.055 &&
-                                    dyUpFromOrigin <= 0.46 &&
-                                    dxAbsFromOrigin <= max(0.035, dyUpFromOrigin * 0.28)
+                                    dyUpFromOrigin >= CGFloat(flightConfig.corridorMinDy) &&
+                                    dyUpFromOrigin <= CGFloat(flightConfig.corridorMaxDy) &&
+                                    dxAbsFromOrigin <= max(
+                                        CGFloat(flightConfig.corridorDxMin),
+                                        dyUpFromOrigin * CGFloat(flightConfig.corridorDxFactor)
+                                    )
 
                                 if isWithinLaunchCorridor {
                                     if let lastFlight = postVanishFlightSamples.last {
-                                        if lastFlight.point.y - candScreenPt.y >= 0.012 &&
-                                           abs(candScreenPt.x - lastFlight.point.x) <= 0.06 {
+                                        if lastFlight.point.y - candScreenPt.y >= CGFloat(flightConfig.postVanishMinProgress) &&
+                                           abs(candScreenPt.x - lastFlight.point.x) <= CGFloat(flightConfig.postVanishMaxDx) {
                                             postVanishFlightSamples.append(
                                                 TimedPoint(point: candScreenPt, presentationTime: presentationTime)
                                             )
@@ -1290,10 +1368,13 @@ nonisolated struct VideoAnalyzer {
                                     CMTimeSubtract(presentationTime, pending.timestamp)
                                 )
                                 hasValidatedUpwardMotion =
-                                    verticalProgress >= 0.008 &&
-                                    verticalProgress <= 0.30 &&
-                                    horizontalMovement <= max(0.04, verticalProgress * 0.52) &&
-                                    elapsedTime <= 0.15
+                                    verticalProgress >= CGFloat(flightConfig.pendingMinProgress) &&
+                                    verticalProgress <= CGFloat(flightConfig.pendingMaxProgress) &&
+                                    horizontalMovement <= max(
+                                        CGFloat(flightConfig.pendingDxMin),
+                                        verticalProgress * CGFloat(flightConfig.pendingDxFactor)
+                                    ) &&
+                                    elapsedTime <= flightConfig.pendingMaxElapsed
                             } else {
                                 hasValidatedUpwardMotion = false
                             }
@@ -1308,7 +1389,7 @@ nonisolated struct VideoAnalyzer {
                                 pendingFlightCandidate = nil
 
                                 if latestBallCoreEval?.isCoreMissingNow ?? false {
-                                    let filterRate: CGFloat = 0.35
+                                    let filterRate = CGFloat(flightConfig.confirmedFilterRate)
                                     let rawP1 = CGPoint(x: pending.box.midX, y: 1.0 - pending.box.midY)
                                     let rawP2 = CGPoint(x: candidate.box.midX, y: 1.0 - candidate.box.midY)
                                     let p1 = CGPoint(
@@ -1363,7 +1444,8 @@ nonisolated struct VideoAnalyzer {
                                 launchCandidateStartedAt = nil
                             }
                         } else if let result = observationResult {
-                            let visionMovedClearlyUp = (result.boundingBox.midY - visionBBox.midY) > 0.04
+                            let visionMovedClearlyUp =
+                                (result.boundingBox.midY - visionBBox.midY) > CGFloat(flightConfig.visionMovedClearlyUpDy)
                             if !isCoreSearchWindowActive || visionMovedClearlyUp {
                                 isFlightSearchActive = false
                                 flightCandidateBox = nil
@@ -1422,7 +1504,7 @@ nonisolated struct VideoAnalyzer {
                 let gapToFirstFlight = CMTimeGetSeconds(
                     CMTimeSubtract(flightPair.first.presentationTime, rawImpactPts)
                 )
-                let impactPts = (gapToFirstFlight > 0.003 && gapToFirstFlight <= 0.14)
+                let impactPts = (gapToFirstFlight > flightConfig.impactGapMin && gapToFirstFlight <= flightConfig.impactGapMax)
                     ? rawImpactPts
                     : CMTimeSubtract(flightPair.first.presentationTime, estimatedFrameStep)
                 let baseSecs = firstTimestamp ?? CMTimeGetSeconds(pts)
@@ -1463,8 +1545,13 @@ nonisolated struct VideoAnalyzer {
                     let vCenter = CGPoint(x: result.boundingBox.midX, y: 1.0 - result.boundingBox.midY)
                     let vMove = hypot(vCenter.x - lastCenter.x, vCenter.y - lastCenter.y)
                     let vDist = hypot(vCenter.x - initialPoint.x, vCenter.y - initialPoint.y)
-                    let confDropped = result.confidence < max(0.68, baselineVisionConfidence * 0.86)
-                    let frozenNearTee = vDist <= 0.045 && vMove < 0.0025
+                    let confDropped = result.confidence < max(
+                        flightConfig.corroborationMinConfidence,
+                        baselineVisionConfidence * flightConfig.corroborationConfidenceRatio
+                    )
+                    let frozenNearTee =
+                        vDist <= CGFloat(flightConfig.frozenNearTeeDistance) &&
+                        vMove < CGFloat(flightConfig.frozenNearTeeMovement)
                     visionCorroboratesDisappearance = confDropped || frozenNearTee
                 } else {
                     visionCorroboratesDisappearance = true
@@ -1473,16 +1560,22 @@ nonisolated struct VideoAnalyzer {
                 if visionCorroboratesDisappearance {
                     let impactPts = ballCoreMonitor.lastIntactPts.isValid
                         ? ballCoreMonitor.lastIntactPts
-                        : CMTimeSubtract(pts, CMTimeMultiply(estimatedFrameStep, multiplier: 6))
+                        : CMTimeSubtract(
+                            pts,
+                            CMTimeMultiply(estimatedFrameStep, multiplier: flightConfig.disappearBackoffFrames)
+                        )
                     let baseSecs = firstTimestamp ?? CMTimeGetSeconds(pts)
                     let shotTime = max(0.0, CMTimeGetSeconds(impactPts) - baseSecs)
-                    let filterRate: CGFloat = 0.35
+                    let filterRate = CGFloat(flightConfig.confirmedFilterRate)
                     let usableRising: [TimedPoint] = postVanishFlightSamples.compactMap { sample in
                         let dyUp = initialPoint.y - sample.point.y
                         let dx = sample.point.x - initialPoint.x
-                        guard dyUp >= 0.05,
-                              dyUp <= 0.46,
-                              abs(dx) <= max(0.035, dyUp * 0.32) else {
+                        guard dyUp >= CGFloat(flightConfig.risingMinDy),
+                              dyUp <= CGFloat(flightConfig.risingMaxDy),
+                              abs(dx) <= max(
+                                  CGFloat(flightConfig.risingDxMin),
+                                  dyUp * CGFloat(flightConfig.risingDxFactor)
+                              ) else {
                             return nil
                         }
                         return TimedPoint(
@@ -1495,16 +1588,17 @@ nonisolated struct VideoAnalyzer {
                     if !usableRising.isEmpty {
                         let firstAirbornePts = usableRising[0].presentationTime
                         let gapSecs = CMTimeGetSeconds(CMTimeSubtract(firstAirbornePts, impactPts))
-                        let calibratedImpactPts = (gapSecs > 0.003 && gapSecs <= 0.14)
+                        let calibratedImpactPts =
+                            (gapSecs > flightConfig.impactGapMin && gapSecs <= flightConfig.impactGapMax)
                             ? impactPts
                             : CMTimeSubtract(firstAirbornePts, estimatedFrameStep)
                         resolvedSamples =
                             [TimedPoint(point: initialPoint, presentationTime: calibratedImpactPts)] +
-                            Array(usableRising.prefix(3))
+                            Array(usableRising.prefix(flightConfig.usableRisingPrefix))
                     } else {
                         let syntheticPt = CGPoint(
                             x: initialPoint.x,
-                            y: max(0.05, initialPoint.y - 0.055)
+                            y: max(CGFloat(flightConfig.syntheticMinY), initialPoint.y - CGFloat(flightConfig.syntheticRiseDy))
                         )
                         let nextPts = CMTimeAdd(impactPts, estimatedFrameStep)
                         resolvedSamples = [
@@ -1532,7 +1626,7 @@ nonisolated struct VideoAnalyzer {
                 }
             }
 
-            if let result = observationResult, result.confidence > 0.15 {
+            if let result = observationResult, result.confidence > launchConfig.minTrackerConfidence {
                 let center = CGPoint(x: result.boundingBox.midX, y: 1.0 - result.boundingBox.midY)
                 var shouldResetTracker = false
 
@@ -1554,14 +1648,18 @@ nonisolated struct VideoAnalyzer {
                     let dyUpwardFromLast = lastCenter.y - center.y
                     let dxFromStart = center.x - startPt.x
 
-                    if originColorDiff >= 0.010 {
+                    if originColorDiff >= launchConfig.originChangedColorDiff {
                         if originChangeStartedAt == nil { originChangeStartedAt = relativeTime }
                     } else {
                         originChangeStartedAt = nil
                     }
 
                     let isVerticalLaunchCandidate =
-                        dyFromStart >= 0.024 && abs(dxFromStart) < max(dyFromStart * 2.5, 0.03)
+                        dyFromStart >= CGFloat(launchConfig.minUpwardDisplacement) &&
+                        abs(dxFromStart) < max(
+                            dyFromStart * CGFloat(launchConfig.verticalDominanceRatio),
+                            CGFloat(launchConfig.minHorizontalAllowance)
+                        )
 
                     if isVerticalLaunchCandidate {
                         if launchCandidateStartedAt == nil { launchCandidateStartedAt = relativeTime }
@@ -1577,11 +1675,12 @@ nonisolated struct VideoAnalyzer {
 
                     let movementFromLast = hypot(center.x - lastCenter.x, center.y - lastCenter.y)
                     let distanceFromStart = hypot(center.x - startPt.x, center.y - startPt.y)
-                    if distanceFromStart < 0.008 {
+                    if distanceFromStart < CGFloat(launchConfig.stationaryAtStartDistance) {
                         lastStationaryAtStartPts = pts
                     }
 
-                    if distanceFromStart > 0.025 && movementFromLast < 0.001 {
+                    if distanceFromStart > CGFloat(launchConfig.frozenAwayMinDistance) &&
+                        movementFromLast < CGFloat(launchConfig.frozenMovementEpsilon) {
                         consecutiveFrozenAwayFrames += 1
                         if frozenAwayStartedAt == nil { frozenAwayStartedAt = relativeTime }
                     } else {
@@ -1600,8 +1699,10 @@ nonisolated struct VideoAnalyzer {
                         shouldResetTracker = true
                     }
 
-                    let isTrackerFrozenNearStart = distanceFromStart <= 0.025 && movementFromLast < 0.001
-                    let hasStrongOriginChange = originColorDiff >= 0.015
+                    let isTrackerFrozenNearStart =
+                        distanceFromStart <= CGFloat(launchConfig.frozenAwayMinDistance) &&
+                        movementFromLast < CGFloat(launchConfig.frozenMovementEpsilon)
+                    let hasStrongOriginChange = originColorDiff >= launchConfig.strongOriginChangeColorDiff
                     if isTrackerFrozenNearStart && hasStrongOriginChange {
                         consecutiveImpactDisappearFrames += 1
                     } else {
@@ -1614,46 +1715,59 @@ nonisolated struct VideoAnalyzer {
                         )
                     }
 
-                    if originColorDiff >= 0.010 {
+                    if originColorDiff >= launchConfig.originChangedColorDiff {
                         consecutiveOriginChangedFrames += 1
                     } else {
                         consecutiveOriginChangedFrames = 0
                     }
 
-                    if dyUpwardFromLast >= 0.003 {
+                    if dyUpwardFromLast >= CGFloat(launchConfig.upwardMoveFromLast) {
                         consecutiveUpwardMoveFrames += 1
                     } else {
                         consecutiveUpwardMoveFrames = 0
                     }
 
                     recentOriginColorDiffs.append(originColorDiff)
-                    if recentOriginColorDiffs.count > 5 { recentOriginColorDiffs.removeFirst() }
+                    if recentOriginColorDiffs.count > launchConfig.recentOriginDiffsLimit {
+                        recentOriginColorDiffs.removeFirst()
+                    }
 
-                    let isAnomalyMove = dyFromStart < -0.015 || abs(center.x - startPt.x) > 0.15 || dyFromLast > 0.02
-                    let isColorChanged = trackerColorDiff > 0.08
+                    let isAnomalyMove =
+                        dyFromStart < -CGFloat(launchConfig.anomalyDownwardDy) ||
+                        abs(center.x - startPt.x) > CGFloat(launchConfig.anomalyHorizontalDx) ||
+                        dyFromLast > CGFloat(launchConfig.anomalyJumpDy)
+                    let isColorChanged = trackerColorDiff > launchConfig.anomalyTrackerColorDiff
 
                     if isAnomalyMove || isColorChanged {
                         let dyFromStartAtLast = startPt.y - lastCenter.y
                         var stationaryFramesAtLastCenter = 0
                         for sample in recentSamples.reversed() {
                             let pt = sample.point
-                            if hypot(pt.x - lastCenter.x, pt.y - lastCenter.y) < 0.005 {
+                            if hypot(pt.x - lastCenter.x, pt.y - lastCenter.y) < CGFloat(launchConfig.stationaryRadius) {
                                 stationaryFramesAtLastCenter += 1
                             } else {
                                 break
                             }
                         }
                         let distFromStartAtLast = hypot(lastCenter.x - startPt.x, startPt.y - lastCenter.y)
-                        let isSuspiciousStationary = (distFromStartAtLast > 0.005) && (stationaryFramesAtLastCenter >= 5)
-                        let hasEnoughUpwardDisplacement = dyFromStartAtLast >= 0.010
-                        let horizontalMovementIsReasonable = abs(lastCenter.x - startPt.x) < 0.06
+                        let isSuspiciousStationary =
+                            (distFromStartAtLast > CGFloat(launchConfig.suspiciousMinDistance)) &&
+                            (stationaryFramesAtLastCenter >= launchConfig.suspiciousStationaryFrames)
+                        let hasEnoughUpwardDisplacement =
+                            dyFromStartAtLast >= CGFloat(launchConfig.anomalyMinUpwardDisplacement)
+                        let horizontalMovementIsReasonable =
+                            abs(lastCenter.x - startPt.x) < CGFloat(launchConfig.horizontalReasonableMax)
                         let originChangedContinuously = consecutiveOriginChangedFrames >= requiredOriginChangedFrames
                         let movedUpContinuously = consecutiveUpwardMoveFrames >= requiredUpwardMoveFrames
                         let hasUsableUpwardPoint = recentSamples.contains { sample in
                             let pt = sample.point
                             let upDist = startPt.y - pt.y
                             let hDist = abs(pt.x - startPt.x)
-                            return upDist >= 0.008 && hDist < max(upDist * 3.0, 0.03)
+                            return upDist >= CGFloat(launchConfig.usableUpwardMinDy) &&
+                                hDist < max(
+                                    upDist * CGFloat(launchConfig.usableUpwardHorizontalRatio),
+                                    CGFloat(launchConfig.usableUpwardHorizontalMin)
+                                )
                         }
 
                         emitLog(
@@ -1673,14 +1787,15 @@ nonisolated struct VideoAnalyzer {
 
                             let initialShot = Self.buildInitialShotSamples(
                                 startPt: startPt,
-                                filterRate: 0.3,
+                                filterRate: CGFloat(launchConfig.filterRate),
                                 recentSamples: recentSamples,
                                 terminalPoint: lastCenter,
                                 terminalPts: lastCenterPts,
                                 lastStationaryPts: lastStationaryAtStartPts,
                                 lastOriginIntactPts: lastOriginIntactPts,
                                 estimatedStep: estimatedFrameStep,
-                                firstTimestamp: firstTimestamp
+                                firstTimestamp: firstTimestamp,
+                                config: shotSamplesConfig
                             )
                             loopPhase = .shotTracking
                             trajectory = initialShot.samples
@@ -1697,19 +1812,22 @@ nonisolated struct VideoAnalyzer {
                             shouldFinishPostImpactTracking = false
                             shouldResetTracker = false
                         } else {
-                            let clearlyInvalidMovement = dyFromStart < -0.015 || abs(dxFromStart) > 0.15
+                            let clearlyInvalidMovement =
+                                dyFromStart < -CGFloat(launchConfig.anomalyDownwardDy) ||
+                                abs(dxFromStart) > CGFloat(launchConfig.anomalyHorizontalDx)
                             shouldResetTracker = shouldResetTracker || clearlyInvalidMovement
                         }
                     } else {
                         recentSamples.append(TimedPoint(point: center, presentationTime: pts))
-                        if recentSamples.count > 15 { recentSamples.removeFirst() }
+                        if recentSamples.count > launchConfig.recentSamplesLimit { recentSamples.removeFirst() }
 
-                        if dyFromStart > 0.024 {
-                            let isCurrentlyMovingUp = dyUpwardFromLast > 0.005
-                            let isVerticalDominant = abs(dxFromStart) < dyFromStart * 2.5
+                        if dyFromStart > CGFloat(launchConfig.minUpwardDisplacement) {
+                            let isCurrentlyMovingUp = dyUpwardFromLast > CGFloat(launchConfig.movingUpFromLast)
+                            let isVerticalDominant =
+                                abs(dxFromStart) < dyFromStart * CGFloat(launchConfig.verticalDominanceRatio)
                             var framesSinceMoved = 0
                             for sample in recentSamples.reversed() {
-                                if (startPt.y - sample.point.y) > 0.01 {
+                                if (startPt.y - sample.point.y) > CGFloat(launchConfig.recentUpwardMarkDy) {
                                     framesSinceMoved += 1
                                 } else {
                                     break
@@ -1720,7 +1838,8 @@ nonisolated struct VideoAnalyzer {
                                 relativeTime - $0 >= requiredOriginChangeDuration
                             } ?? false
                             let hasRecentLaunchCandidate = hasPendingLaunchCandidate
-                            let hasEnoughUpwardDisplacement = dyFromStart >= 0.024
+                            let hasEnoughUpwardDisplacement =
+                                dyFromStart >= CGFloat(launchConfig.minUpwardDisplacement)
                             let hasConsecutiveUpwardMovement =
                                 consecutiveUpwardMoveFrames >= requiredUpwardMoveFrames
 
@@ -1739,14 +1858,15 @@ nonisolated struct VideoAnalyzer {
                                 )
                                 let initialShot = Self.buildInitialShotSamples(
                                     startPt: startPt,
-                                    filterRate: 0.3,
+                                    filterRate: CGFloat(launchConfig.filterRate),
                                     recentSamples: recentSamples,
                                     terminalPoint: center,
                                     terminalPts: pts,
                                     lastStationaryPts: lastStationaryAtStartPts,
                                     lastOriginIntactPts: lastOriginIntactPts,
                                     estimatedStep: estimatedFrameStep,
-                                    firstTimestamp: firstTimestamp
+                                    firstTimestamp: firstTimestamp,
+                                    config: shotSamplesConfig
                                 )
                                 loopPhase = .shotTracking
                                 trajectory = initialShot.samples
@@ -1763,7 +1883,9 @@ nonisolated struct VideoAnalyzer {
                                 shouldFinishPostImpactTracking = false
                                 shouldResetTracker = false
                             } else {
-                                let clearlyInvalidMovement = dyFromStart < -0.015 || abs(dxFromStart) > 0.15
+                                let clearlyInvalidMovement =
+                                    dyFromStart < -CGFloat(launchConfig.anomalyDownwardDy) ||
+                                    abs(dxFromStart) > CGFloat(launchConfig.anomalyHorizontalDx)
                                 shouldResetTracker = shouldResetTracker || clearlyInvalidMovement
                             }
                         }
@@ -1773,13 +1895,13 @@ nonisolated struct VideoAnalyzer {
 
                     let dxFromStart = center.x - initialPoint.x
                     let filteredCenter = CGPoint(
-                        x: initialPoint.x + dxFromStart * 0.3,
+                        x: initialPoint.x + dxFromStart * CGFloat(trackingConfig.filterRate),
                         y: center.y
                     )
 
                     var isValidTrackingPoint = true
-                    if result.confidence < 0.20 { isValidTrackingPoint = false }
-                    if trackerColorDiff > 0.16 { isValidTrackingPoint = false }
+                    if result.confidence < trackingConfig.minConfidence { isValidTrackingPoint = false }
+                    if trackerColorDiff > trackingConfig.maxTrackerColorDiff { isValidTrackingPoint = false }
 
                     if let lastPt = trajectory.last?.point {
                         let deltaX = filteredCenter.x - lastPt.x
@@ -1788,11 +1910,17 @@ nonisolated struct VideoAnalyzer {
                         let verticalMove = abs(deltaY)
                         let totalMove = hypot(deltaX, deltaY)
 
-                        let directionIsAcceptable = (trackingFrameCount <= 3) ? (deltaY < 0.002) : true
-                        let moveIsLargeEnough = totalMove > 0.0015
-                        let moveIsNotExcessive = totalMove < 0.10
+                        let directionIsAcceptable = (trackingFrameCount <= trackingConfig.earlyFrameCount)
+                            ? (deltaY < CGFloat(trackingConfig.earlyMaxDeltaY))
+                            : true
+                        let moveIsLargeEnough = totalMove > CGFloat(trackingConfig.minMove)
+                        let moveIsNotExcessive = totalMove < CGFloat(trackingConfig.maxMove)
                         let horizontalMoveIsReasonable =
-                            horizontalMove < 0.05 || horizontalMove < max(verticalMove * 6.0, 0.015)
+                            horizontalMove < CGFloat(trackingConfig.horizontalFree) ||
+                            horizontalMove < max(
+                                verticalMove * CGFloat(trackingConfig.horizontalVerticalRatio),
+                                CGFloat(trackingConfig.horizontalMin)
+                            )
 
                         if !directionIsAcceptable || !moveIsLargeEnough || !moveIsNotExcessive || !horizontalMoveIsReasonable {
                             isValidTrackingPoint = false
@@ -1803,7 +1931,7 @@ nonisolated struct VideoAnalyzer {
                     if isValidTrackingPoint {
                         if let lastPt = trajectory.last?.point {
                             let distance = hypot(filteredCenter.x - lastPt.x, filteredCenter.y - lastPt.y)
-                            if distance > 0.0015 {
+                            if distance > CGFloat(trackingConfig.minMove) {
                                 let newTimed = TimedPoint(point: filteredCenter, presentationTime: pts)
                                 trajectory.append(newTimed)
                                 postImpactValidPointCount += 1
@@ -1868,8 +1996,14 @@ nonisolated struct VideoAnalyzer {
                         currentObservation = nil
                     } else if loopPhase == .shotTracking, let shotObservation = observationResult {
                         let originalBox = shotObservation.boundingBox
-                        let expandedWidth = min(originalBox.width + 0.04, 0.14)
-                        let expandedHeight = min(originalBox.height + 0.04, 0.14)
+                        let expandedWidth = min(
+                            originalBox.width + CGFloat(trackingConfig.observationExpandMargin),
+                            CGFloat(trackingConfig.observationExpandMax)
+                        )
+                        let expandedHeight = min(
+                            originalBox.height + CGFloat(trackingConfig.observationExpandMargin),
+                            CGFloat(trackingConfig.observationExpandMax)
+                        )
                         let expandedBox = CGRect(
                             x: originalBox.midX - expandedWidth / 2,
                             y: originalBox.midY - expandedHeight / 2,
@@ -1882,7 +2016,10 @@ nonisolated struct VideoAnalyzer {
                     } else if loopPhase == .armed {
                         if burstGate.isBurstActive(at: pts) {
                             let expandedBox = result.boundingBox
-                                .insetBy(dx: -0.05, dy: -0.08)
+                                .insetBy(
+                                    dx: -CGFloat(trackingConfig.burstInsetDx),
+                                    dy: -CGFloat(trackingConfig.burstInsetDy)
+                                )
                                 .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
                             currentObservation = (expandedBox.width > 0 && expandedBox.height > 0)
                                 ? VNDetectedObjectObservation(boundingBox: expandedBox)
@@ -1901,9 +2038,11 @@ nonisolated struct VideoAnalyzer {
                     let dyFromStart = startPt.y - lastCenter.y
 
                     recentOriginColorDiffs.append(originColorDiff)
-                    if recentOriginColorDiffs.count > 5 { recentOriginColorDiffs.removeFirst() }
+                    if recentOriginColorDiffs.count > launchConfig.recentOriginDiffsLimit {
+                        recentOriginColorDiffs.removeFirst()
+                    }
 
-                    if originColorDiff >= 0.010 {
+                    if originColorDiff >= launchConfig.originChangedColorDiff {
                         consecutiveOriginChangedFrames += 1
                     } else {
                         consecutiveOriginChangedFrames = 0
@@ -1912,23 +2051,30 @@ nonisolated struct VideoAnalyzer {
                     var stationaryFramesAtLastCenter = 0
                     for sample in recentSamples.reversed() {
                         let pt = sample.point
-                        if hypot(pt.x - lastCenter.x, pt.y - lastCenter.y) < 0.005 {
+                        if hypot(pt.x - lastCenter.x, pt.y - lastCenter.y) < CGFloat(launchConfig.stationaryRadius) {
                             stationaryFramesAtLastCenter += 1
                         } else {
                             break
                         }
                     }
                     let distFromStart = hypot(lastCenter.x - startPt.x, startPt.y - lastCenter.y)
-                    let isSuspiciousStationary = (distFromStart > 0.005) && (stationaryFramesAtLastCenter >= 5)
-                    let hasClearlyMovedUp = dyFromStart >= 0.008
-                    let horizontalMoveIsSmall = abs(lastCenter.x - startPt.x) < 0.06
+                    let isSuspiciousStationary =
+                        (distFromStart > CGFloat(launchConfig.suspiciousMinDistance)) &&
+                        (stationaryFramesAtLastCenter >= launchConfig.suspiciousStationaryFrames)
+                    let hasClearlyMovedUp = dyFromStart >= CGFloat(launchConfig.rescueMinUpwardDisplacement)
+                    let horizontalMoveIsSmall =
+                        abs(lastCenter.x - startPt.x) < CGFloat(launchConfig.horizontalReasonableMax)
                     let originChangedContinuously = consecutiveOriginChangedFrames >= requiredOriginChangedFrames
                     let movedUpContinuously = consecutiveUpwardMoveFrames >= requiredUpwardMoveFrames
                     let hasUsableFlightPoint = recentSamples.contains { sample in
                         let pt = sample.point
                         let upDist = startPt.y - pt.y
                         let hDist = abs(pt.x - startPt.x)
-                        return upDist >= 0.008 && hDist < max(upDist * 3.0, 0.03)
+                        return upDist >= CGFloat(launchConfig.usableUpwardMinDy) &&
+                            hDist < max(
+                                upDist * CGFloat(launchConfig.usableUpwardHorizontalRatio),
+                                CGFloat(launchConfig.usableUpwardHorizontalMin)
+                            )
                     }
 
                     if hasClearlyMovedUp &&
@@ -1944,14 +2090,15 @@ nonisolated struct VideoAnalyzer {
 
                         let initialShot = Self.buildInitialShotSamples(
                             startPt: startPt,
-                            filterRate: 0.3,
+                            filterRate: CGFloat(launchConfig.filterRate),
                             recentSamples: recentSamples,
                             terminalPoint: lastCenter,
                             terminalPts: lastCenterPts,
                             lastStationaryPts: lastStationaryAtStartPts,
                             lastOriginIntactPts: lastOriginIntactPts,
                             estimatedStep: estimatedFrameStep,
-                            firstTimestamp: firstTimestamp
+                            firstTimestamp: firstTimestamp,
+                            config: shotSamplesConfig
                         )
                         loopPhase = .shotTracking
                         trajectory = initialShot.samples

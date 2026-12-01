@@ -48,7 +48,13 @@ struct CameraPreviewView: UIViewRepresentable {
             guard let connection = layer.connection else { return }
 
             let resolvedAngle: CGFloat? = {
-                if let interfaceOrientation = view?.window?.windowScene?.interfaceOrientation {
+                if let windowScene = view?.window?.windowScene {
+                    let interfaceOrientation: UIInterfaceOrientation
+                    if #available(iOS 26.0, *) {
+                        interfaceOrientation = windowScene.effectiveGeometry.interfaceOrientation
+                    } else {
+                        interfaceOrientation = windowScene.interfaceOrientation
+                    }
                     switch interfaceOrientation {
                     case .portrait: return 90
                     case .portraitUpsideDown: return 270

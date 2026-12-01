@@ -48,3 +48,9 @@ playground.xcworkspace
 *.mobileprovision
 *.cer
 *.key
+HANDOFF.md
+
+# Regression test videos (keep .gitkeep / README.md / *.json / baseline.json)
+ShotTracerMVPTests/TestVideos/*.mp4
+ShotTracerMVPTests/TestVideos/*.mov
+ShotTracerMVPTests/TestVideos/*.m4v

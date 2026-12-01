@@ -79,6 +79,24 @@ struct ShotTracerReviewTests {
         #expect(ClubCalibration.revisionHistory.count >= 2)
     }
 
+    @Test func clubCalibrationRationalesAreMarkedUnverifiedAndFreeOfMeasuredClaims() {
+        for club in MeasurementViewModel.supportedClubs {
+            let rationale = ClubCalibration.rationale(for: club)
+            #expect(rationale.validationStatus == .unverified, "\(club) は未検証であること")
+            #expect(rationale.validatedOn == nil)
+            #expect(rationale.sampleCount == 0)
+            #expect(rationale.referenceSource.contains("経験的な暫定値（実測未検証）"))
+            #expect(!rationale.referenceSource.contains("TrackMan"))
+            #expect(!rationale.ballSpeedBasis.contains("実測比率"))
+        }
+        for revision in ClubCalibration.revisionHistory {
+            #expect(!revision.summary.contains("実測統計"))
+            #expect(!revision.summary.contains("TrackMan"))
+            #expect(!revision.summary.contains("実測へ較正"))
+            #expect(!revision.rationale.contains("実測統計"))
+        }
+    }
+
     // MARK: - 【3-1: videoNormalizedPoints 座標補正のテスト】
 
     @Test func videoNormalizedPointsPortraitAndLandscapeOrientations() {

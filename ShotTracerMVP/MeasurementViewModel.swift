@@ -1600,37 +1600,41 @@ class MeasurementViewModel: ObservableObject {
 
             let handlers = VideoAnalyzer.ProgressHandlers(
                 onMetadataLoaded: { [weak self] nominalFPS, _ in
+                    guard let viewModel = self else { return }
                     await MainActor.run {
-                        self?.activeVideoNominalFPS = nominalFPS
+                        viewModel.activeVideoNominalFPS = nominalFPS
                     }
                 },
                 shouldContinue: { [weak self] in
-                    await MainActor.run {
-                        guard let self else { return false }
-                        return self.isVideoMode && (self.phase == .armed || self.phase == .shotTracking)
+                    guard let viewModel = self else { return false }
+                    return await MainActor.run {
+                        viewModel.isVideoMode && (viewModel.phase == .armed || viewModel.phase == .shotTracking)
                     }
                 },
                 onDebugBoundingBox: { [weak self] rect in
+                    guard let viewModel = self else { return }
                     await MainActor.run {
-                        guard let self, self.isVideoMode else { return }
-                        self.debugBoundingBoxNormalized = rect
+                        guard viewModel.isVideoMode else { return }
+                        viewModel.debugBoundingBoxNormalized = rect
                     }
                 },
                 onShotDetected: { [weak self] initialTrajectory, shotTimeSeconds in
+                    guard let viewModel = self else { return }
                     await MainActor.run {
-                        guard let self, self.isVideoMode, self.phase == .armed else { return }
-                        self.phase = .shotTracking
-                        self.setHint(.videoShotDetectedAnalyzing)
-                        self.tracerPointsNormalized = initialTrajectory.map(\.point)
-                        self.liveTrackedSamples = initialTrajectory
-                        self.videoShotTime = shotTimeSeconds
+                        guard viewModel.isVideoMode, viewModel.phase == .armed else { return }
+                        viewModel.phase = .shotTracking
+                        viewModel.setHint(.videoShotDetectedAnalyzing)
+                        viewModel.tracerPointsNormalized = initialTrajectory.map(\.point)
+                        viewModel.liveTrackedSamples = initialTrajectory
+                        viewModel.videoShotTime = shotTimeSeconds
                     }
                 },
                 onTrajectoryPointAppended: { [weak self] sample in
+                    guard let viewModel = self else { return }
                     await MainActor.run {
-                        guard let self, self.isVideoMode, self.phase == .shotTracking else { return }
-                        self.tracerPointsNormalized.append(sample.point)
-                        self.liveTrackedSamples.append(sample)
+                        guard viewModel.isVideoMode, viewModel.phase == .shotTracking else { return }
+                        viewModel.tracerPointsNormalized.append(sample.point)
+                        viewModel.liveTrackedSamples.append(sample)
                     }
                 }
             )

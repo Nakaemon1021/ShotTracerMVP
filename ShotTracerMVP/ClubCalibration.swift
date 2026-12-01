@@ -16,6 +16,14 @@ nonisolated struct ClubCalibrationSpec: Equatable, Sendable {
     let baseCd: Double          // [-]   無スピン基準抗力係数 Cd0（ディンプル球空力モデル基底値）
 }
 
+/// 較正値が実測データで検証済みかどうか。
+/// - `unverified`: 経験的な暫定値。TrackMan 等の実測データとの照合は未実施。
+/// - `verified`: 実測データ（検証日・サンプル数を併記）で照合済み。
+nonisolated enum ClubValidationStatus: String, Equatable, Sendable {
+    case unverified
+    case verified
+}
+
 nonisolated struct ClubCalibrationRationale: Equatable, Sendable {
     let club: String
     let referenceSource: String
@@ -23,6 +31,12 @@ nonisolated struct ClubCalibrationRationale: Equatable, Sendable {
     let ballSpeedBasis: String
     let launchAndSpinBasis: String
     let dragCoefficientBasis: String
+    /// 検証状態（既定: 未検証）。検証を実施したら `verified` と下記2項目を更新する。
+    var validationStatus: ClubValidationStatus = .unverified
+    /// 検証日（ISO 8601 形式 `yyyy-MM-dd`）。未検証なら nil。
+    var validatedOn: String? = nil
+    /// 検証に使った実測ショット数。未検証なら 0。
+    var sampleCount: Int = 0
 }
 
 nonisolated struct ClubCalibrationRevision: Equatable, Sendable {
@@ -47,15 +61,15 @@ nonisolated enum ClubCalibration {
             version: "2.0.0",
             date: "2026-11-27",
             affectedClubs: ["Driver", "3W", "5W", "7I", "9I", "PW", "SW"],
-            summary: "3Dピンホール逆投影＋MAP推定導入に伴い、一般男性アマチュア実測統計（TrackMan Amateur基準）へ較正",
-            rationale: "ツアープロ基準の過大な初速・低スピン値により7Iで213y等の過大推定が発生していた問題を解消するため、一般的な練習場ユーザー層（Driver HS 40〜42 m/s、7I Carry 約145〜150 yd）のボール初速・打ち出し角・バックスピン量・ディンプル球基底抗力係数(baseCd)へ全面再較正。"
+            summary: "3Dピンホール逆投影＋MAP推定導入に伴い、一般的な練習場ユーザー層を想定した経験的な暫定値（実測未検証）へ再設定",
+            rationale: "ツアープロ基準の過大な初速・低スピン値により7Iで213y等の過大推定が発生していた問題を解消するため、一般的な練習場ユーザー層（想定: Driver HS 40〜42 m/s、7I Carry 約145〜150 yd）を目安に、ボール初速・打ち出し角・バックスピン量・ディンプル球基底抗力係数(baseCd)を経験的な暫定値（実測未検証）として全面再設定。TrackMan 等の実測データとの照合は未実施。"
         )
     ]
 
     static let rationales: [String: ClubCalibrationRationale] = [
         "Driver": ClubCalibrationRationale(
             club: "Driver",
-            referenceSource: "TrackMan Male Amateur Average (HS 40–42 m/s) & USGA/R&A Dimple Aerodynamics",
+            referenceSource: "経験的な暫定値（実測未検証）／想定: 一般男性アマチュア（HS 40–42 m/s）、ディンプル球の一般的な空力特性",
             targetGolferProfile: "一般男性アマチュア（ドライバーキャリー約215〜225yd）",
             ballSpeedBasis: "ミート率1.44〜1.46想定で基準初速 60.5 m/s、ミスヒット〜ハードヒットをカバーする 46.0〜74.0 m/s を探索範囲に設定。",
             launchAndSpinBasis: "標準ロフト10.5°での適正打ち出し 13.0°（範囲 8.5°〜17.2°）、スピン量 2800 rpm を採用。",
@@ -63,15 +77,15 @@ nonisolated enum ClubCalibration {
         ),
         "3W": ClubCalibrationRationale(
             club: "3W",
-            referenceSource: "TrackMan Male Amateur Fairway Wood Benchmark",
+            referenceSource: "経験的な暫定値（実測未検証）／想定: 一般男性アマチュアのフェアウェイウッド",
             targetGolferProfile: "一般男性アマチュア（3Wキャリー約195〜205yd）",
-            ballSpeedBasis: "基準初速 56.2 m/s（探索範囲 42.5〜68.5 m/s）。Driver比で約7%減衰する実測比率に準拠。",
+            ballSpeedBasis: "基準初速 56.2 m/s（探索範囲 42.5〜68.5 m/s）。Driver比で約7%減衰する経験的な比率で設定（実測未検証）。",
             launchAndSpinBasis: "ロフト15°前後に対応し基準打ち出し角 13.8°（範囲 9.5°〜18.0°）、スピン量 3650 rpm を採用。",
             dragCoefficientBasis: "初速低下に伴うわずかな遷移領域寄与を反映し baseCd = 0.200 を採用。"
         ),
         "5W": ClubCalibrationRationale(
             club: "5W",
-            referenceSource: "TrackMan Male Amateur Fairway Wood Benchmark",
+            referenceSource: "経験的な暫定値（実測未検証）／想定: 一般男性アマチュアのフェアウェイウッド",
             targetGolferProfile: "一般男性アマチュア（5Wキャリー約180〜192yd）",
             ballSpeedBasis: "基準初速 53.0 m/s（探索範囲 40.0〜64.5 m/s）。",
             launchAndSpinBasis: "ロフト18°前後に対応し基準打ち出し角 15.0°（範囲 11.0°〜19.4°）、スピン量 4350 rpm を採用。",
@@ -79,7 +93,7 @@ nonisolated enum ClubCalibration {
         ),
         "7I": ClubCalibrationRationale(
             club: "7I",
-            referenceSource: "TrackMan Male Amateur 7-Iron Benchmark & Range Ball Field Calibration",
+            referenceSource: "経験的な暫定値（実測未検証）／想定: 一般男性アマチュアの7番アイアン、練習場ボール使用",
             targetGolferProfile: "一般男性アマチュア（7Iキャリー約142〜152yd、最高到達点約78〜88ft）",
             ballSpeedBasis: "基準初速 45.2 m/s（約101 mph、探索範囲 34.5〜53.6 m/s）。2ピース練習場ボールの初速抑制も考慮。",
             launchAndSpinBasis: "ロフト30°〜34°帯の平均打ち出し角 18.8°（範囲 14.0°〜22.2°）、スピン量 6250 rpm を採用。",
@@ -87,7 +101,7 @@ nonisolated enum ClubCalibration {
         ),
         "9I": ClubCalibrationRationale(
             club: "9I",
-            referenceSource: "TrackMan Male Amateur Short Iron Benchmark",
+            referenceSource: "経験的な暫定値（実測未検証）／想定: 一般男性アマチュアのショートアイアン",
             targetGolferProfile: "一般男性アマチュア（9Iキャリー約120〜132yd）",
             ballSpeedBasis: "基準初速 41.2 m/s（探索範囲 31.0〜48.5 m/s）。",
             launchAndSpinBasis: "ロフト40°〜42°帯の平均打ち出し角 22.4°（範囲 17.5°〜26.0°）、スピン量 7600 rpm を採用。",
@@ -95,7 +109,7 @@ nonisolated enum ClubCalibration {
         ),
         "PW": ClubCalibrationRationale(
             club: "PW",
-            referenceSource: "TrackMan Male Amateur Wedge Benchmark",
+            referenceSource: "経験的な暫定値（実測未検証）／想定: 一般男性アマチュアのウェッジ",
             targetGolferProfile: "一般男性アマチュア（PWキャリー約105〜116yd）",
             ballSpeedBasis: "基準初速 38.2 m/s（探索範囲 28.0〜45.5 m/s）。",
             launchAndSpinBasis: "ロフト44°〜46°帯の平均打ち出し角 25.6°（範囲 20.5°〜30.0°）、スピン量 8300 rpm を採用。",
@@ -103,7 +117,7 @@ nonisolated enum ClubCalibration {
         ),
         "SW": ClubCalibrationRationale(
             club: "SW",
-            referenceSource: "TrackMan Male Amateur Sand Wedge Benchmark",
+            referenceSource: "経験的な暫定値（実測未検証）／想定: 一般男性アマチュアのサンドウェッジ",
             targetGolferProfile: "一般男性アマチュア（SWフルショットキャリー約80〜90yd）",
             ballSpeedBasis: "基準初速 33.6 m/s（探索範囲 22.0〜40.0 m/s）。ハーフ〜フルショットを許容。",
             launchAndSpinBasis: "ロフト54°〜58°帯の平均打ち出し角 29.8°（範囲 24.0°〜35.0°）、スピン量 9100 rpm を採用。",
