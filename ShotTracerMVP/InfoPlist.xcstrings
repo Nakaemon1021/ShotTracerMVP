@@ -36,7 +36,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ShotTracer uses the camera to capture your golf swing, track the ball in flight, and record videos with shot tracer overlays."
+            "value" : "MajorMeasure uses the camera to capture your golf swing, track the ball in flight, and record videos with shot tracer overlays."
           }
         },
         "ja" : {
@@ -53,7 +53,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ShotTracer uses the microphone to detect club impact sound for accurate shot timing and to record swing audio (visual tracking works even without microphone access)."
+            "value" : "MajorMeasure uses the microphone to detect club impact sound for accurate shot timing and to record swing audio (visual tracking works even without microphone access)."
           }
         },
         "ja" : {
@@ -70,7 +70,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ShotTracer needs permission to save swing videos with shot tracer overlays to your Photo Library."
+            "value" : "MajorMeasure needs permission to save swing videos with shot tracer overlays to your Photo Library."
           }
         },
         "ja" : {
@@ -87,7 +87,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ShotTracer accesses your Photo Library to import swing videos for trajectory analysis and to save traced videos."
+            "value" : "MajorMeasure accesses your Photo Library to import swing videos for trajectory analysis and to save traced videos."
           }
         },
         "ja" : {

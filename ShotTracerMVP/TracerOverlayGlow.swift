@@ -11,8 +11,34 @@ import SwiftUI
 import UIKit
 
 nonisolated enum TaperedTracerRibbon {
-    static let broadcastScarletUIColor = UIColor(red: 0.95, green: 0.11, blue: 0.08, alpha: 0.94)
-    static let broadcastGlowUIColor = UIColor(red: 1.0, green: 0.18, blue: 0.10, alpha: 1.0)
+    static let broadcastScarletUIColor = UIColor(red: 0.92, green: 0.08, blue: 0.07, alpha: 0.96)
+    static let broadcastGlowUIColor = UIColor(red: 1.0, green: 0.24, blue: 0.08, alpha: 1.0)
+
+    /// 手本動画（放送品質 Shot Tracer）準拠のグラデーション色（根元の半透明アンバー → 中盤レッドオレンジ → 先端クリムゾンレッド）
+    static let gradientStartUIColor = UIColor(red: 1.00, green: 0.56, blue: 0.12, alpha: 0.42)
+    static let gradientEarlyUIColor = UIColor(red: 0.99, green: 0.36, blue: 0.08, alpha: 0.78)
+    static let gradientMidUIColor = UIColor(red: 0.97, green: 0.18, blue: 0.06, alpha: 0.92)
+    static let gradientEndUIColor = UIColor(red: 0.92, green: 0.08, blue: 0.07, alpha: 0.96)
+
+    static let gradientLocations: [NSNumber] = [0.0, 0.18, 0.48, 1.0]
+
+    static var gradientCGColors: [CGColor] {
+        [
+            gradientStartUIColor.cgColor,
+            gradientEarlyUIColor.cgColor,
+            gradientMidUIColor.cgColor,
+            gradientEndUIColor.cgColor
+        ]
+    }
+
+    static var swiftUIGradientStops: [Gradient.Stop] {
+        [
+            .init(color: Color(uiColor: gradientStartUIColor), location: 0.0),
+            .init(color: Color(uiColor: gradientEarlyUIColor), location: 0.18),
+            .init(color: Color(uiColor: gradientMidUIColor), location: 0.48),
+            .init(color: Color(uiColor: gradientEndUIColor), location: 1.0)
+        ]
+    }
 
     static func startWidth(for viewportSize: CGSize) -> CGFloat {
         let minDim = min(viewportSize.width, viewportSize.height)
@@ -103,9 +129,10 @@ nonisolated enum TaperedTracerRibbon {
 
         return (0..<points.count).map { i in
             if i <= clampedApex {
-                // ピンホール透視投影：上昇区間は画面上の距離に対して線形に細くなる（直線の3Dレーザー円錐）
+                // ピンホール透視投影：手前は存在感を保ちつつ遠方へ滑らかに絞り込む（端点は 1.0 -> apexRatio を維持）
                 let t = min(1.0, max(0.0, cum[i] / apexLen))
-                return 1.0 - (1.0 - apexRatio) * t
+                let shapedT = pow(t, 0.85)
+                return 1.0 - (1.0 - apexRatio) * shapedT
             } else {
                 // 頂点〜遠方フェアウェイ落下区間：さらに奥行き方向へ細く収束
                 let t = min(1.0, max(0.0, (cum[i] - apexLen) / descentLen))
@@ -196,8 +223,10 @@ nonisolated enum TaperedTracerRibbon {
         leftEdge.reserveCapacity(n)
         rightEdge.reserveCapacity(n)
 
+        let minHalfWidth: CGFloat = 0.65
+
         for i in 0..<n {
-            let r = max(0.9, 0.5 * baseWidth * widthFactors[i])
+            let r = max(minHalfWidth, 0.5 * baseWidth * widthFactors[i])
             let t = tangents[i]
             let normal = CGPoint(x: -t.y, y: t.x)
             leftEdge.append(CGPoint(x: points[i].x + normal.x * r, y: points[i].y + normal.y * r))
@@ -208,7 +237,7 @@ nonisolated enum TaperedTracerRibbon {
         let capSteps = 8
 
         // 始点ラウンドキャップ（R_0 -> -T_0 -> L_0）
-        let r0 = max(0.9, 0.5 * baseWidth * widthFactors[0])
+        let r0 = max(minHalfWidth, 0.5 * baseWidth * widthFactors[0])
         let t0 = tangents[0]
         let n0 = CGPoint(x: -t0.y, y: t0.x)
         path.move(to: rightEdge[0])
@@ -229,7 +258,7 @@ nonisolated enum TaperedTracerRibbon {
         }
 
         // 先端シャープラウンドキャップ（L_{n-1} -> +T_{n-1} -> R_{n-1}）
-        let rEnd = max(0.9, 0.5 * baseWidth * widthFactors[n - 1])
+        let rEnd = max(minHalfWidth, 0.5 * baseWidth * widthFactors[n - 1])
         let tEnd = tangents[n - 1]
         let nEnd = CGPoint(x: -tEnd.y, y: tEnd.x)
         for step in 1...capSteps {
@@ -261,8 +290,8 @@ nonisolated enum TaperedTracerRibbon {
         let container = CALayer()
         container.frame = CGRect(origin: .zero, size: renderSize)
         container.shadowColor = broadcastGlowUIColor.cgColor
-        container.shadowOpacity = 0.32
-        container.shadowRadius = max(4.0, min(renderSize.width, renderSize.height) * 0.005)
+        container.shadowOpacity = 0.20
+        container.shadowRadius = max(3.0, min(renderSize.width, renderSize.height) * 0.0038)
         container.shadowOffset = .zero
 
         guard normalizedPoints.count >= 2 else {
@@ -293,15 +322,37 @@ nonisolated enum TaperedTracerRibbon {
         let climbDuration = max(0.22, totalDuration * climbFraction)
         let descentDuration = max(0.25, totalDuration * (1.0 - climbFraction))
 
-        // 1. 上昇レーザー円錐レイヤー（0 ... apexIdx）
+        // 1. 上昇レーザー円錐レイヤー（0 ... apexIdx）：根元の半透明オレンジ -> 頂点の濃いクリムゾンレッド
         let climbPts = Array(pts[0...apexIdx])
         let climbFactors = Array(factors[0...apexIdx])
         if climbPts.count >= 2,
            let climbRibbonPath = cgPath(points: climbPts, widthFactors: climbFactors, baseWidth: baseWidth) {
-            let climbRibbon = CAShapeLayer()
-            climbRibbon.frame = container.bounds
-            climbRibbon.path = climbRibbonPath
-            climbRibbon.fillColor = broadcastScarletUIColor.cgColor
+            let climbRibbonShape = CAShapeLayer()
+            climbRibbonShape.frame = container.bounds
+            climbRibbonShape.path = climbRibbonPath
+            climbRibbonShape.fillColor = UIColor.white.cgColor
+
+            let climbGradient = CAGradientLayer()
+            climbGradient.frame = container.bounds
+            climbGradient.colors = gradientCGColors
+            climbGradient.locations = gradientLocations
+            let safeW = max(1.0, renderSize.width)
+            let safeH = max(1.0, renderSize.height)
+            let startUnit = CGPoint(
+                x: min(1.0, max(0.0, climbPts[0].x / safeW)),
+                y: min(1.0, max(0.0, climbPts[0].y / safeH))
+            )
+            let endUnit = CGPoint(
+                x: min(1.0, max(0.0, climbPts[climbPts.count - 1].x / safeW)),
+                y: min(1.0, max(0.0, climbPts[climbPts.count - 1].y / safeH))
+            )
+            climbGradient.startPoint = startUnit
+            climbGradient.endPoint = endUnit
+            climbGradient.mask = climbRibbonShape
+
+            let climbRevealWrapper = CALayer()
+            climbRevealWrapper.frame = container.bounds
+            climbRevealWrapper.addSublayer(climbGradient)
 
             let climbCenterPath = UIBezierPath()
             climbCenterPath.move(to: climbPts[0])
@@ -327,8 +378,8 @@ nonisolated enum TaperedTracerRibbon {
             climbAnim.fillMode = .both
             climbMask.add(climbAnim, forKey: "revealClimb")
 
-            climbRibbon.mask = climbMask
-            container.addSublayer(climbRibbon)
+            climbRevealWrapper.mask = climbMask
+            container.addSublayer(climbRevealWrapper)
         }
 
         // 2. 頂点ヘアピン〜遠方フェアウェイ落下レイヤー（apexIdx ... end）
@@ -435,21 +486,34 @@ struct TracerOverlayGlow: View {
                 }
 
                 let ribbonPath = Path(cgRibbon)
+                let startPt = dedup.points[0]
+                let apexPt = dedup.points[min(max(0, dedup.apexIndex), dedup.points.count - 1)]
+                let gradientEndPt = hypot(apexPt.x - startPt.x, apexPt.y - startPt.y) > 4.0
+                    ? apexPt
+                    : (sliced.points.last ?? startPt)
 
-                // 外側の繊細なレッドグロー（滲みすぎないツアー中継風）
-                context.drawLayer { layer in
-                    layer.addFilter(.blur(radius: glowBlur))
-                    layer.fill(
-                        ribbonPath,
-                        with: .color(color.opacity(glowOpacity))
-                    )
+                let broadcastGradient = Gradient(stops: TaperedTracerRibbon.swiftUIGradientStops)
+                let ribbonShading = GraphicsContext.Shading.linearGradient(
+                    broadcastGradient,
+                    startPoint: startPt,
+                    endPoint: gradientEndPt
+                )
+
+                // 外側の控えめなグロー（手本動画のように実写へ自然に馴染む輪郭）
+                let subtleGlowOpacity = min(glowOpacity, 0.24)
+                if subtleGlowOpacity > 0.01 && glowBlur > 0.1 {
+                    context.drawLayer { layer in
+                        layer.opacity = opacity * subtleGlowOpacity
+                        layer.addFilter(.blur(radius: max(2.0, glowBlur * 0.72)))
+                        layer.fill(ribbonPath, with: ribbonShading)
+                    }
                 }
 
-                // 遠近テーパー付き3Dレーザーリボン本体（手前は太く、遠方ほど鋭く収束）
-                context.fill(
-                    ribbonPath,
-                    with: .color(color.opacity(opacity))
-                )
+                // 遠近テーパー付き3Dレーザーリボン本体（根元の半透明オレンジ -> 頂点・着弾の濃いクリムゾンレッド）
+                context.drawLayer { layer in
+                    layer.opacity = opacity
+                    layer.fill(ribbonPath, with: ribbonShading)
+                }
             }
         }
         .allowsHitTesting(false)

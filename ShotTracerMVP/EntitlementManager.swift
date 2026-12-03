@@ -289,7 +289,7 @@ final class EntitlementManager: ObservableObject {
             switch outcome {
             case .purchased:
                 setProUnlocked(true)
-                statusMessage = "ShotTracer Pro が有効になりました！"
+                statusMessage = "MajorMeasure Pro が有効になりました！"
                 AppLogger.info("Pro purchase verified and unlocked.", category: .store)
                 return true
             case .userCancelled:
@@ -320,7 +320,7 @@ final class EntitlementManager: ObservableObject {
             let state = try await storeClient.syncAndRestore(productID: Self.proProductID)
             applyVerifiedEntitlementState(state)
             if state.hasActiveProEntitlement {
-                statusMessage = "購入を復元しました。ShotTracer Pro が有効です！"
+                statusMessage = "購入を復元しました。MajorMeasure Pro が有効です！"
                 return true
             } else if state.hasUnverifiedEntitlement {
                 statusMessage = "購入情報の署名検証に失敗しました。"

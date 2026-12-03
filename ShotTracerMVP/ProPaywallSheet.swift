@@ -21,7 +21,7 @@ struct ProPaywallSheet: View {
                                 )
                             )
 
-                        Text(entitlement.proProduct?.displayName ?? "ShotTracer Pro")
+                        Text(entitlement.proProduct?.displayName ?? "MajorMeasure Pro")
                             .font(.title2.bold())
 
                         Text(
@@ -64,7 +64,7 @@ struct ProPaywallSheet: View {
                     }
 
                     if entitlement.isProUnlocked {
-                        Label("ShotTracer Pro 解除済み", systemImage: "checkmark.circle.fill")
+                        Label("MajorMeasure Pro 解除済み", systemImage: "checkmark.circle.fill")
                             .font(.headline)
                             .foregroundStyle(.green)
                             .padding(.vertical, 12)
@@ -153,7 +153,7 @@ struct ProPaywallSheet: View {
                 }
                 .padding(.horizontal, 20)
             }
-            .navigationTitle("ShotTracer Pro")
+            .navigationTitle("MajorMeasure Pro")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -204,7 +204,7 @@ struct SettingsSheet: View {
                 Section("プラン・利用状況") {
                     if entitlement.isProUnlocked {
                         HStack {
-                            Label("ShotTracer Pro", systemImage: "crown.fill")
+                            Label("MajorMeasure Pro", systemImage: "crown.fill")
                                 .foregroundStyle(.orange)
                                 .font(.headline)
                             Spacer()
@@ -223,7 +223,7 @@ struct SettingsSheet: View {
                         Button {
                             showPaywall = true
                         } label: {
-                            Label("ShotTracer Pro を解除（無制限・4K対応）", systemImage: "crown.fill")
+                            Label("MajorMeasure Pro を解除（無制限・4K対応）", systemImage: "crown.fill")
                                 .foregroundStyle(.orange)
                         }
 
@@ -292,7 +292,7 @@ struct SettingsSheet: View {
                                     Text(preset.displayTitle)
                                         .foregroundStyle(.primary)
                                     if preset == .uhd4k60 && !entitlement.canUse4KCapture {
-                                        Text("ShotTracer Pro で選択可能")
+                                        Text("MajorMeasure Pro で選択可能")
                                             .font(.caption2)
                                             .foregroundStyle(.orange)
                                     }

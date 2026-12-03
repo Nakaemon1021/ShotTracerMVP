@@ -21,17 +21,17 @@
       "localizations" : [
         {
           "description" : "1日の弾道計測回数が無制限になり、4K / 60fps 高精細撮影モードが解放されます（買い切り）。",
-          "displayName" : "ShotTracer Pro（買い切り）",
+          "displayName" : "MajorMeasure Pro（買い切り）",
           "locale" : "ja"
         },
         {
           "description" : "Unlock unlimited daily shot measurements and 4K / 60fps high-definition capture (one-time purchase).",
-          "displayName" : "ShotTracer Pro",
+          "displayName" : "MajorMeasure Pro",
           "locale" : "en_US"
         }
       ],
       "productID" : "com.qwe8881.ShotTracerMVP.pro",
-      "referenceName" : "ShotTracer Pro Unlock",
+      "referenceName" : "MajorMeasure Pro Unlock",
       "type" : "NonConsumable"
     }
   ],
