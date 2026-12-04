@@ -246,7 +246,8 @@ struct AnalyzerConfigTests {
         {
           "flight": { "coreMLMinConfidence": 0.35 },
           "sampling": { "analysisFrameInterval": 0.05 },
-          "burst": { "impactBurstDuration": { "value": 4, "timescale": 10 } }
+          "burst": { "impactBurstDuration": { "value": 4, "timescale": 10 } },
+          "clubBand": { "driverMidSpeedBoundaryMS": 55.0, "speedHysteresisMS": 1.0 }
         }
         """
         let partial = try AnalyzerConfig.decodeJSON(from: Data(partialJSON.utf8))
@@ -256,6 +257,9 @@ struct AnalyzerConfigTests {
         #expect(partial.sampling.flightLumaWidth == 112)
         #expect(partial.burst.impactBurstDuration == CMTime(value: 4, timescale: 10))
         #expect(partial.launch == AnalyzerConfig.default.launch)
+        #expect(partial.clubBand.driverMidSpeedBoundaryMS == 55.0)
+        #expect(partial.clubBand.speedHysteresisMS == 1.0)
+        #expect(partial.clubBand.midShortSpeedBoundaryMS == AnalyzerConfig.default.clubBand.midShortSpeedBoundaryMS)
     }
 
     @Test func regressionTestConfigResolutionSupportsEnvInlinePathAndDirectOverride() throws {

@@ -222,3 +222,272 @@ nonisolated enum ClubCalibration {
         }
     }
 }
+
+// MARK: - クラブ帯（ClubBand）定義・既存 ClubCalibration からの代表値導出・自動判定
+
+/// 「自動（Auto）」選択時に観測値から切り替える3段階のクラブ帯。
+nonisolated enum ClubBand: String, CaseIterable, Codable, Equatable, Sendable {
+    /// ドライバー〜フェアウェイウッド上位（Driver, 3W）
+    case driver
+    /// フェアウェイウッド下位・長いアイアン〜ミドルアイアン（5W, 7I）
+    case mid
+    /// ショートアイアン〜ウェッジ（9I, PW, SW）
+    case short
+
+    /// 各帯を構成する既存の ClubCalibration 定義済みクラブ一覧。
+    var memberClubs: [String] {
+        switch self {
+        case .driver:
+            return ["Driver", "3W"]
+        case .mid:
+            return ["5W", "7I"]
+        case .short:
+            return ["9I", "PW", "SW"]
+        }
+    }
+
+    /// 手動クラブ名に対応する期待クラブ帯（評価・回帰比較用）。
+    static func expectedBand(forClub club: String) -> ClubBand? {
+        for band in Self.allCases where band.memberClubs.contains(club) {
+            return band
+        }
+        return nil
+    }
+}
+
+/// 自動判定で広範囲事前分布（wideSpec）へフォールバックした理由。
+nonisolated enum ClubBandFallbackReason: String, Codable, Equatable, Sendable {
+    case insufficientObservations
+    case ambiguousBoundary
+}
+
+/// 自動判定の結果（UIには表示せず、結果保持・ログ・テスト検証でのみ使用する）。
+nonisolated struct ClubBandResolution: Codable, Equatable, Sendable {
+    let resolvedBand: ClubBand?
+    let confidence: Double
+    let usedWideFallback: Bool
+    let fallbackReason: ClubBandFallbackReason?
+    let provisionalBallSpeedMS: Double?
+    let provisionalLaunchDeg: Double?
+    let observationFrameCount: Int
+}
+
+extension ClubCalibration {
+    /// クラブ未指定（自動判定）を表す選択値。
+    static let autoOption = "Auto"
+
+    /// 既存の較正値を持つ全7番手。
+    static let allManualClubs: [String] = ["Driver", "3W", "5W", "7I", "9I", "PW", "SW"]
+
+    /// 指定された既存クラブ群の `ClubCalibrationSpec` のみから代表パラメータを導出する（新規数値の創作なし）。
+    /// - 探索範囲（min/max）: 構成クラブ群の最小値〜最大値の包絡
+    /// - 基準値（baseSpeed, baseLaunchDeg, spinRPM, baseCd）: 構成クラブ群の算術平均
+    static func derivedSpec(fromClubs clubs: [String]) -> ClubCalibrationSpec {
+        let specs = clubs.map { spec(for: $0) }
+        guard !specs.isEmpty else {
+            return spec(for: "7I")
+        }
+        let count = Double(specs.count)
+        return ClubCalibrationSpec(
+            baseSpeed: specs.reduce(0.0) { $0 + $1.baseSpeed } / count,
+            minSpeed: specs.map(\.minSpeed).min()!,
+            maxSpeed: specs.map(\.maxSpeed).max()!,
+            baseLaunchDeg: specs.reduce(0.0) { $0 + $1.baseLaunchDeg } / count,
+            minLaunchDeg: specs.map(\.minLaunchDeg).min()!,
+            maxLaunchDeg: specs.map(\.maxLaunchDeg).max()!,
+            spinRPM: specs.reduce(0.0) { $0 + $1.spinRPM } / count,
+            baseCd: specs.reduce(0.0) { $0 + $1.baseCd } / count
+        )
+    }
+
+    /// 指定したクラブ帯の代表 `ClubCalibrationSpec`。
+    static func spec(for band: ClubBand) -> ClubCalibrationSpec {
+        derivedSpec(fromClubs: band.memberClubs)
+    }
+
+    /// 全クラブを覆う広い事前分布（暫定推定および曖昧・観測不足時のフォールバック用）。
+    static var wideSpec: ClubCalibrationSpec {
+        derivedSpec(fromClubs: allManualClubs)
+    }
+
+    /// 既存7番手（打ち出し角昇順: Driver → SW）の `ClubCalibrationSpec` を線形補間する。
+    /// 広範囲の暫定推定時に、特定番手へ偏らせず全打ち出し角域で整合する空力値・初速リッジ正則化を導出するために用いる（新規数値の創作なし）。
+    static func interpolatedSpec(forLaunchDeg launchDeg: Double) -> ClubCalibrationSpec {
+        let orderedSpecs = allManualClubs.map { spec(for: $0) }
+        guard let first = orderedSpecs.first, let last = orderedSpecs.last else {
+            return spec(for: "7I")
+        }
+        if launchDeg <= first.baseLaunchDeg {
+            return first
+        }
+        if launchDeg >= last.baseLaunchDeg {
+            return last
+        }
+        for i in 0..<(orderedSpecs.count - 1) {
+            let a = orderedSpecs[i]
+            let b = orderedSpecs[i + 1]
+            if launchDeg >= a.baseLaunchDeg && launchDeg <= b.baseLaunchDeg {
+                let span = max(b.baseLaunchDeg - a.baseLaunchDeg, 1e-6)
+                let t = (launchDeg - a.baseLaunchDeg) / span
+                return ClubCalibrationSpec(
+                    baseSpeed: a.baseSpeed + (b.baseSpeed - a.baseSpeed) * t,
+                    minSpeed: a.minSpeed + (b.minSpeed - a.minSpeed) * t,
+                    maxSpeed: a.maxSpeed + (b.maxSpeed - a.maxSpeed) * t,
+                    baseLaunchDeg: launchDeg,
+                    minLaunchDeg: a.minLaunchDeg + (b.minLaunchDeg - a.minLaunchDeg) * t,
+                    maxLaunchDeg: a.maxLaunchDeg + (b.maxLaunchDeg - a.maxLaunchDeg) * t,
+                    spinRPM: a.spinRPM + (b.spinRPM - a.spinRPM) * t,
+                    baseCd: a.baseCd + (b.baseCd - a.baseCd) * t
+                )
+            }
+        }
+        return last
+    }
+}
+
+nonisolated enum ClubBandClassifier {
+    /// 観測フレーム不足時の広範囲フォールバック結果を生成する。
+    static func insufficientObservationsResolution(observationFrameCount: Int) -> ClubBandResolution {
+        ClubBandResolution(
+            resolvedBand: nil,
+            confidence: 0.0,
+            usedWideFallback: true,
+            fallbackReason: .insufficientObservations,
+            provisionalBallSpeedMS: nil,
+            provisionalLaunchDeg: nil,
+            observationFrameCount: max(0, observationFrameCount)
+        )
+    }
+
+    /// 暫定推定された初速・打ち出し角からクラブ帯を判定する（ヒステリシスおよび曖昧フォールバック付き）。
+    static func classify(
+        provisionalSpeedMS: Double,
+        provisionalLaunchDeg: Double,
+        observationFrameCount: Int,
+        previousBand: ClubBand? = nil,
+        config: AnalyzerConfig.ClubBandClassification = .default
+    ) -> ClubBandResolution {
+        guard observationFrameCount >= config.minObservationFrames else {
+            return insufficientObservationsResolution(observationFrameCount: observationFrameCount)
+        }
+
+        // ヒステリシス符号: 前回帯から離れる側へ実効境界をシフトしてチャタリングを防ぐ
+        let dmShiftSign: Double
+        switch previousBand {
+        case .driver: dmShiftSign = -1.0
+        case .mid:    dmShiftSign = +1.0
+        default:      dmShiftSign = 0.0
+        }
+
+        let msShiftSign: Double
+        switch previousBand {
+        case .mid:   msShiftSign = -1.0
+        case .short: msShiftSign = +1.0
+        default:     msShiftSign = 0.0
+        }
+
+        let dmSpeedEff = config.driverMidSpeedBoundaryMS + dmShiftSign * config.speedHysteresisMS
+        let dmLaunchEff = config.driverMidLaunchBoundaryDeg - dmShiftSign * config.launchHysteresisDeg
+
+        let msSpeedEff = config.midShortSpeedBoundaryMS + msShiftSign * config.speedHysteresisMS
+        let msLaunchEff = config.midShortLaunchBoundaryDeg - msShiftSign * config.launchHysteresisDeg
+
+        let speedScale = max(0.1, config.speedMarginScaleMS)
+        let launchScale = max(0.1, config.launchMarginScaleDeg)
+        let weightSum = max(1e-6, config.speedWeight + config.launchWeight)
+        let wV = config.speedWeight / weightSum
+        let wTh = config.launchWeight / weightSum
+
+        let dmMv = (provisionalSpeedMS - dmSpeedEff) / speedScale
+        let dmMth = (dmLaunchEff - provisionalLaunchDeg) / launchScale
+        let marginDM = wV * dmMv + wTh * dmMth
+        let oppositionDM = (dmMv * dmMth < 0.0) ? abs(dmMv - dmMth) : 0.0
+
+        let msMv = (provisionalSpeedMS - msSpeedEff) / speedScale
+        let msMth = (msLaunchEff - provisionalLaunchDeg) / launchScale
+        let marginMS = wV * msMv + wTh * msMth
+        let oppositionMS = (msMv * msMth < 0.0) ? abs(msMv - msMth) : 0.0
+
+        let obsFactor = 0.70 + 0.30 * min(
+            1.0,
+            Double(observationFrameCount) / Double(max(1, config.fullConfidenceObservationFrames))
+        )
+
+        // どちらかの実効境界デッドバンド内にある場合は曖昧として広範囲へフォールバック
+        if abs(marginDM) < config.ambiguousMarginThreshold || abs(marginMS) < config.ambiguousMarginThreshold {
+            let nearest = min(abs(marginDM), abs(marginMS))
+            let rawConf = (1.0 - exp(-1.35 * nearest)) * obsFactor
+            let cappedConf = min(rawConf, max(0.0, config.minConfidenceForBandLock * 0.95))
+            return ClubBandResolution(
+                resolvedBand: nil,
+                confidence: min(1.0, max(0.0, cappedConf)),
+                usedWideFallback: true,
+                fallbackReason: .ambiguousBoundary,
+                provisionalBallSpeedMS: provisionalSpeedMS,
+                provisionalLaunchDeg: provisionalLaunchDeg,
+                observationFrameCount: observationFrameCount
+            )
+        }
+
+        let candidateBand: ClubBand
+        let activeMargin: Double
+        let activeOpposition: Double
+
+        if marginDM >= config.ambiguousMarginThreshold {
+            candidateBand = .driver
+            activeMargin = marginDM
+            activeOpposition = oppositionDM
+        } else if marginMS <= -config.ambiguousMarginThreshold {
+            candidateBand = .short
+            activeMargin = abs(marginMS)
+            activeOpposition = oppositionMS
+        } else {
+            candidateBand = .mid
+            activeMargin = min(abs(marginDM), marginMS)
+            activeOpposition = max(oppositionDM, oppositionMS)
+        }
+
+        // 初速と打ち出し角が境界を挟んで大きく逆方向へ矛盾する場合は曖昧としてフォールバック
+        if activeOpposition > config.maxSpeedLaunchDisagreement {
+            let cappedConf = max(0.0, config.minConfidenceForBandLock * 0.80)
+            return ClubBandResolution(
+                resolvedBand: nil,
+                confidence: min(1.0, cappedConf),
+                usedWideFallback: true,
+                fallbackReason: .ambiguousBoundary,
+                provisionalBallSpeedMS: provisionalSpeedMS,
+                provisionalLaunchDeg: provisionalLaunchDeg,
+                observationFrameCount: observationFrameCount
+            )
+        }
+
+        let oppositionPenalty = max(
+            0.0,
+            1.0 - max(0.0, activeOpposition - 1.0) / max(0.5, config.maxSpeedLaunchDisagreement)
+        )
+        let marginConfidence = 1.0 - exp(-1.35 * activeMargin)
+        let confidence = min(1.0, max(0.0, marginConfidence * obsFactor * oppositionPenalty))
+
+        if confidence < config.minConfidenceForBandLock {
+            return ClubBandResolution(
+                resolvedBand: nil,
+                confidence: confidence,
+                usedWideFallback: true,
+                fallbackReason: .ambiguousBoundary,
+                provisionalBallSpeedMS: provisionalSpeedMS,
+                provisionalLaunchDeg: provisionalLaunchDeg,
+                observationFrameCount: observationFrameCount
+            )
+        }
+
+        return ClubBandResolution(
+            resolvedBand: candidateBand,
+            confidence: confidence,
+            usedWideFallback: false,
+            fallbackReason: nil,
+            provisionalBallSpeedMS: provisionalSpeedMS,
+            provisionalLaunchDeg: provisionalLaunchDeg,
+            observationFrameCount: observationFrameCount
+        )
+    }
+}

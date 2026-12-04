@@ -21,6 +21,19 @@ nonisolated enum RegressionBaselineTolerance {
     static let epsilon: Double = 1e-9
 }
 
+/// クラブ「Auto」選択時と手動選択（正解クラブ指定）時の推定差分サマリ（baseline.json 記録用）。
+nonisolated struct AutoVsManualClubComparison: Codable, Equatable, Sendable {
+    var comparedShotCount: Int
+    var clubBandMatchRate: Double?
+    var fallbackRate: Double?
+    var meanClubBandConfidence: Double?
+    var meanAbsCarryDiffYards: Double?
+    var meanAbsBallSpeedDiffMS: Double?
+    var meanAbsLaunchDiffDeg: Double?
+    /// 実動画未配置時に合成データで代替算出した場合は true、実動画由来の場合は false。
+    var isSyntheticSubstitute: Bool = false
+}
+
 /// baseline.json の内容。平均処理時間は記録のみで、判定には使わない。
 nonisolated struct RegressionBaseline: Codable, Equatable, Sendable {
     var version: Int = 1
@@ -30,6 +43,7 @@ nonisolated struct RegressionBaseline: Codable, Equatable, Sendable {
     var falsePositiveRate: Double?
     var meanTrajectoryErrorPx: Double?
     var meanProcessingTimeSeconds: Double
+    var autoVsManualClubComparison: AutoVsManualClubComparison? = nil
 }
 
 extension VideoRegressionTests {
@@ -94,14 +108,19 @@ extension VideoRegressionTests {
         return nil
     }
 
-    static func makeBaseline(from evalSummary: AggregateMetrics, now: Date = Date()) -> RegressionBaseline {
+    static func makeBaseline(
+        from evalSummary: AggregateMetrics,
+        autoVsManualClubComparison: AutoVsManualClubComparison? = nil,
+        now: Date = Date()
+    ) -> RegressionBaseline {
         RegressionBaseline(
             generatedAt: ISO8601DateFormatter().string(from: now),
             evalVideoCount: evalSummary.totalVideos,
             shotDetectionSuccessRate: evalSummary.shotDetectionSuccessRate,
             falsePositiveRate: evalSummary.falsePositiveRate,
             meanTrajectoryErrorPx: evalSummary.meanTrajectoryErrorPx,
-            meanProcessingTimeSeconds: evalSummary.meanProcessingTimeSeconds
+            meanProcessingTimeSeconds: evalSummary.meanProcessingTimeSeconds,
+            autoVsManualClubComparison: autoVsManualClubComparison
         )
     }
 
@@ -187,6 +206,7 @@ extension VideoRegressionTests {
     static func processBaseline(
         evalSummary: AggregateMetrics,
         videoDirectoryURL: URL,
+        autoVsManualClubComparison: AutoVsManualClubComparison? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws {
         guard evalSummary.totalVideos > 0 else {
@@ -196,7 +216,11 @@ extension VideoRegressionTests {
 
         if isBaselineUpdateRequested(environment: environment) {
             let url = baselineWriteURL(videoDirectoryURL: videoDirectoryURL)
-            try writeBaseline(makeBaseline(from: evalSummary), to: url)
+            let baseline = makeBaseline(
+                from: evalSummary,
+                autoVsManualClubComparison: autoVsManualClubComparison
+            )
+            try writeBaseline(baseline, to: url)
             print("📌 [VideoRegressionTests] UPDATE_BASELINE=1: baseline を更新しました: \(url.path)")
             return
         }

@@ -167,9 +167,11 @@ struct ShotTracerMVPTests {
 
     @Test func defaultClubAndSupportedClubsExcludeToyIndoor() {
         let vm = MeasurementViewModel()
-        #expect(vm.selectedClub == "Driver")
+        #expect(vm.selectedClub == MeasurementViewModel.autoClubOption)
+        #expect(MeasurementViewModel.autoClubOption == "Auto")
         #expect(!MeasurementViewModel.supportedClubs.contains("Toy/Indoor"))
         #expect(MeasurementViewModel.supportedClubs == ["Driver", "3W", "5W", "7I", "9I", "PW", "SW"])
+        #expect(MeasurementViewModel.clubMenuOptions == ["Auto", "Driver", "3W", "5W", "7I", "9I", "PW", "SW"])
     }
 
     @Test func autoScanCoreMLCandidateSelectionAndOrientationMapping() {

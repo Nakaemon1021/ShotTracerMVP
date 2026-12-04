@@ -780,6 +780,10 @@ struct TopOverlayBar: View {
 
     private var clubMenuButton: some View {
         Menu {
+            Button(MeasurementViewModel.autoClubOption) {
+                vm.selectedClub = MeasurementViewModel.autoClubOption
+            }
+            Divider()
             ForEach(MeasurementViewModel.supportedClubs, id: \.self) { club in
                 Button(club) {
                     vm.selectedClub = club

@@ -452,6 +452,102 @@ struct VideoRegressionTests {
         )
     }
 
+    struct AutoVsManualShotSample: Sendable {
+        let club: String
+        let trajectory: [VideoAnalyzer.TimedPoint]
+        let nominalFPS: Double
+        let isPortraitSpace: Bool
+    }
+
+    /// 検出された軌跡サンプル群に対して手動クラブ指定と「Auto」の双方で3D弾道推定を実行し、差分を集計する。
+    static func evaluateAutoVsManualClubComparison(
+        samples: [AutoVsManualShotSample],
+        clubBandConfig: AnalyzerConfig.ClubBandClassification = .default,
+        isSyntheticSubstitute: Bool = false
+    ) -> AutoVsManualClubComparison? {
+        guard !samples.isEmpty else { return nil }
+
+        var bandMatches = 0
+        var bandComparableCount = 0
+        var fallbackCount = 0
+        var confidences: [Double] = []
+        var carryDiffs: [Double] = []
+        var speedDiffs: [Double] = []
+        var launchDiffs: [Double] = []
+        var evaluatedCount = 0
+
+        for sample in samples {
+            guard sample.trajectory.count >= 2 else { continue }
+            let points = sample.trajectory.map(\.point)
+            let rawTimes = sample.trajectory.map(\.presentationTimeSeconds)
+            let t0 = rawTimes.first ?? 0.0
+            let relTimes = rawTimes.map { max(0.0, $0 - t0) }
+            let duration = max(
+                1.0 / max(1.0, sample.nominalFPS),
+                relTimes.last ?? (Double(points.count - 1) / max(1.0, sample.nominalFPS))
+            )
+            let usesSynthetic = sample.trajectory.contains(where: \.isSynthetic)
+
+            let manualSim = MeasurementViewModel.simulate3DLaserTrajectory(
+                .init(
+                    measuredPoints: points,
+                    measuredDurationSeconds: duration,
+                    club: sample.club,
+                    isPortraitSpace: sample.isPortraitSpace,
+                    sampleTimesSeconds: relTimes,
+                    isSyntheticFallback: usesSynthetic,
+                    clubBandConfig: clubBandConfig
+                )
+            )
+            let autoSim = MeasurementViewModel.simulate3DLaserTrajectory(
+                .init(
+                    measuredPoints: points,
+                    measuredDurationSeconds: duration,
+                    club: MeasurementViewModel.autoClubOption,
+                    isPortraitSpace: sample.isPortraitSpace,
+                    sampleTimesSeconds: relTimes,
+                    isSyntheticFallback: usesSynthetic,
+                    clubBandConfig: clubBandConfig
+                )
+            )
+
+            evaluatedCount += 1
+            carryDiffs.append(abs(autoSim.metrics.carryYards - manualSim.metrics.carryYards))
+            speedDiffs.append(abs(autoSim.metrics.ballSpeedMS - manualSim.metrics.ballSpeedMS))
+            launchDiffs.append(abs(autoSim.metrics.launchDeg - manualSim.metrics.launchDeg))
+
+            if let resolution = autoSim.clubBandResolution {
+                confidences.append(resolution.confidence)
+                if resolution.usedWideFallback {
+                    fallbackCount += 1
+                }
+                if let expectedBand = ClubBand.expectedBand(forClub: sample.club) {
+                    bandComparableCount += 1
+                    if resolution.resolvedBand == expectedBand {
+                        bandMatches += 1
+                    }
+                }
+            }
+        }
+
+        guard evaluatedCount > 0 else { return nil }
+        let denom = Double(evaluatedCount)
+        return AutoVsManualClubComparison(
+            comparedShotCount: evaluatedCount,
+            clubBandMatchRate: bandComparableCount > 0
+                ? Double(bandMatches) / Double(bandComparableCount)
+                : nil,
+            fallbackRate: Double(fallbackCount) / denom,
+            meanClubBandConfidence: confidences.isEmpty
+                ? nil
+                : confidences.reduce(0.0, +) / Double(confidences.count),
+            meanAbsCarryDiffYards: carryDiffs.reduce(0.0, +) / denom,
+            meanAbsBallSpeedDiffMS: speedDiffs.reduce(0.0, +) / denom,
+            meanAbsLaunchDiffDeg: launchDiffs.reduce(0.0, +) / denom,
+            isSyntheticSubstitute: isSyntheticSubstitute
+        )
+    }
+
     static func runVideoRegressionBenchmark(
         videoDirectoryURL: URL? = nil,
         configOverride: AnalyzerConfig? = nil,
@@ -473,6 +569,7 @@ struct VideoRegressionTests {
         let analyzer = VideoAnalyzer()
         let decoder = JSONDecoder()
         var evaluations: [VideoCaseEvaluation] = []
+        var evalAutoVsManualSamples: [AutoVsManualShotSample] = []
 
         for videoURL in videoURLs {
             let jsonURL = videoURL.deletingPathExtension().appendingPathExtension("json")
@@ -491,6 +588,21 @@ struct VideoRegressionTests {
                 output: output
             )
             evaluations.append(eval)
+
+            if gt.split == .eval,
+               gt.isPositiveShotCase,
+               output.isShotDetected,
+               output.trajectory.count >= 2 {
+                let isPortrait = output.orientedVideoSize.height > output.orientedVideoSize.width
+                evalAutoVsManualSamples.append(
+                    AutoVsManualShotSample(
+                        club: gt.club,
+                        trajectory: output.trajectory,
+                        nominalFPS: max(1.0, output.nominalFPS),
+                        isPortraitSpace: isPortrait
+                    )
+                )
+            }
         }
 
         let allSummary = Self.aggregate(label: "ALL", cases: evaluations)
@@ -515,10 +627,17 @@ struct VideoRegressionTests {
         print("📊 [VideoRegressionTests] CSV report written to: \(csvURL.path)")
         #expect(FileManager.default.fileExists(atPath: csvURL.path))
 
+        let autoVsManual = Self.evaluateAutoVsManualClubComparison(
+            samples: evalAutoVsManualSamples,
+            clubBandConfig: config.clubBand,
+            isSyntheticSubstitute: false
+        )
+
         // eval split のみをベースラインと比較する（UPDATE_BASELINE=1 なら更新）
         try Self.processBaseline(
             evalSummary: evalSummary,
             videoDirectoryURL: videoDir,
+            autoVsManualClubComparison: autoVsManual,
             environment: environment
         )
     }

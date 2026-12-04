@@ -17,7 +17,9 @@ import UIKit
 import Photos
 
 class MeasurementViewModel: ObservableObject {
+    static let autoClubOption: String = ClubCalibration.autoOption
     static let supportedClubs: [String] = ["Driver", "3W", "5W", "7I", "9I", "PW", "SW"]
+    static var clubMenuOptions: [String] { [autoClubOption] + supportedClubs }
 
     nonisolated struct TracerRevealSchedule: Equatable {
         let startReferenceTime: TimeInterval
@@ -373,7 +375,15 @@ class MeasurementViewModel: ObservableObject {
     }
     @Published var isTapEnabled: Bool = true
     @Published var aimPointNormalized: CGPoint? = nil
-    @Published var selectedClub: String = "Driver"
+    @Published var selectedClub: String = ClubCalibration.autoOption {
+        didSet {
+            if selectedClub != oldValue, selectedClub != Self.autoClubOption {
+                lastResolvedClubBand = nil
+            }
+        }
+    }
+    private(set) var lastResolvedClubBand: ClubBand? = nil
+    private(set) var lastClubBandResolution: ClubBandResolution? = nil
     @Published var showMetricsOverlay: Bool = true
     @Published private(set) var tracerRevealSchedule: TracerRevealSchedule? = nil
     @Published private(set) var recoveredVideos: [CameraManager.RecoveredVideoItem] = []
@@ -540,6 +550,8 @@ class MeasurementViewModel: ObservableObject {
         var directionDeg: Double = 0
         var ballSpeedMS: Double = 0
         var apexFeet: Double = 0
+        var resolvedClubBand: ClubBand? = nil
+        var clubBandConfidence: Double? = nil
     }
 
     nonisolated static func speedAndLaunchText(
@@ -566,12 +578,15 @@ class MeasurementViewModel: ObservableObject {
         var isPortraitSpace: Bool = false
         var sampleTimesSeconds: [Double]? = nil
         var isSyntheticFallback: Bool = false
+        var previousClubBand: ClubBand? = nil
+        var clubBandConfig: AnalyzerConfig.ClubBandClassification = .default
     }
 
     nonisolated struct BallisticSimulationResult {
         let trajectoryPoints: [CGPoint]
         let metrics: ShotMetrics
         let hangTimeSeconds: Double
+        var clubBandResolution: ClubBandResolution? = nil
     }
 
     let camera = CameraManager()
@@ -774,11 +789,20 @@ class MeasurementViewModel: ObservableObject {
     nonisolated static func simulate3DLaserTrajectory(
         _ input: BallisticSimulationInput
     ) -> BallisticSimulationResult {
+        let isAutoClub = (input.club == Self.autoClubOption)
+
         guard let firstPt = input.measuredPoints.first else {
+            let emptyResolution = isAutoClub
+                ? ClubBandClassifier.insufficientObservationsResolution(observationFrameCount: 0)
+                : nil
             return BallisticSimulationResult(
                 trajectoryPoints: [],
-                metrics: ShotMetrics(),
-                hangTimeSeconds: 0.0
+                metrics: ShotMetrics(
+                    resolvedClubBand: emptyResolution?.resolvedBand,
+                    clubBandConfidence: emptyResolution?.confidence
+                ),
+                hangTimeSeconds: 0.0,
+                clubBandResolution: emptyResolution
             )
         }
 
@@ -788,10 +812,17 @@ class MeasurementViewModel: ObservableObject {
                 firstPt,
                 CGPoint(x: firstPt.x, y: max(0.0, firstPt.y - 0.02))
             ]
+            let emptyResolution = isAutoClub
+                ? ClubBandClassifier.insufficientObservationsResolution(observationFrameCount: 0)
+                : nil
             return BallisticSimulationResult(
                 trajectoryPoints: fallback,
-                metrics: ShotMetrics(),
-                hangTimeSeconds: 1.0
+                metrics: ShotMetrics(
+                    resolvedClubBand: emptyResolution?.resolvedBand,
+                    clubBandConfidence: emptyResolution?.confidence
+                ),
+                hangTimeSeconds: 1.0,
+                clubBandResolution: emptyResolution
             )
         }
 
@@ -810,9 +841,6 @@ class MeasurementViewModel: ObservableObject {
         let radius = 0.021335
         let area = Double.pi * radius * radius
         let aeroConst = 0.5 * rho * area / mass
-
-        let spec = ClubCalibration.spec(for: input.club)
-        let omegaSpin0 = spec.spinRPM * 2.0 * .pi / 60.0
 
         // 2. 後方ダウンザライン3Dピンホール逆投影 ＋ ベイズ番手事前分布（MAP推定）による初速・打ち出し角・方向角の物理推定
         let sampleCount = input.measuredPoints.count
@@ -845,11 +873,23 @@ class MeasurementViewModel: ObservableObject {
             }
         }
 
+        let spec: ClubCalibrationSpec
+        let omegaSpin0: Double
+        let clubBandResolution: ClubBandResolution?
         let ballSpeedMS: Double
         let launchDeg: Double
         let azimuthRad: Double
 
         if input.isSyntheticFallback {
+            if isAutoClub {
+                let resolution = ClubBandClassifier.insufficientObservationsResolution(observationFrameCount: 0)
+                clubBandResolution = resolution
+                spec = ClubCalibration.wideSpec
+            } else {
+                clubBandResolution = nil
+                spec = ClubCalibration.spec(for: input.club)
+            }
+            omegaSpin0 = spec.spinRPM * 2.0 * .pi / 60.0
             ballSpeedMS = spec.baseSpeed
             launchDeg = spec.baseLaunchDeg
             azimuthRad = 0.0
@@ -873,84 +913,151 @@ class MeasurementViewModel: ObservableObject {
                 obsDEta.append(dEta)
             }
 
-            let sigmaV = max(3.5, (spec.maxSpeed - spec.minSpeed) * 0.28)
-            let sigmaTheta = max(1.8, (spec.maxLaunchDeg - spec.minLaunchDeg) * 0.30)
             let obsWeight = obsTimes.count >= 2 ? 1.65 : 1.05
             let huberDelta = 2.2
 
-            func evaluateMAPCost(vCand: Double, thetaCandDeg: Double) -> Double {
-                let thRad = thetaCandDeg * .pi / 180.0
-                let vy0 = vCand * sin(thRad)
-                let vz0 = vCand * cos(thRad)
-                let s0 = (radius * omegaSpin0) / max(vCand, 1.0)
-                let cl0 = min(0.355, (0.55 * s0) / (0.18 + s0))
-                let cd0 = spec.baseCd + 0.21 * s0 + 0.06 * s0 * s0
-                let ay0 = aeroConst * vCand * (cl0 * vz0 - cd0 * vy0) - g
-                let az0 = -aeroConst * vCand * (cd0 * vz0 + cl0 * vy0)
+            func solveMAPSpeedAndLaunch(
+                using candidateSpec: ClubCalibrationSpec,
+                useManifoldProvisionalPrior: Bool = false,
+                priorWeightScale: Double? = nil,
+                coarseStepsV: Int = 14,
+                coarseStepsTheta: Int = 12
+            ) -> (ballSpeedMS: Double, launchDeg: Double) {
+                let fixedOmegaSpin0 = candidateSpec.spinRPM * 2.0 * .pi / 60.0
+                let fixedSigmaV = max(3.5, (candidateSpec.maxSpeed - candidateSpec.minSpeed) * 0.28)
+                let fixedSigmaTheta = max(1.8, (candidateSpec.maxLaunchDeg - candidateSpec.minLaunchDeg) * 0.30)
 
-                var obsLossSum = 0.0
-                for k in 0..<obsTimes.count {
-                    let tk = obsTimes[k]
-                    let yPred = max(0.0, vy0 * tk + 0.5 * ay0 * tk * tk)
-                    let zPred = max(0.05, vz0 * tk + 0.5 * az0 * tk * tk)
-                    let dEtaPred = (yPred + cameraCalibration.horizonTangent * zPred) /
-                        (cameraCalibration.standbackMeters + zPred)
-                    let sigmaEta = 0.024 + 0.14 * tk
-                    let u = abs(dEtaPred - obsDEta[k]) / sigmaEta
-                    let huber = u <= huberDelta
-                        ? (0.5 * u * u)
-                        : (huberDelta * (u - 0.5 * huberDelta))
-                    obsLossSum += huber
+                func evaluateMAPCost(vCand: Double, thetaCandDeg: Double) -> Double {
+                    let aeroSpec = useManifoldProvisionalPrior
+                        ? ClubCalibration.interpolatedSpec(forLaunchDeg: thetaCandDeg)
+                        : candidateSpec
+                    let candidateOmegaSpin0 = useManifoldProvisionalPrior
+                        ? (aeroSpec.spinRPM * 2.0 * .pi / 60.0)
+                        : fixedOmegaSpin0
+
+                    let thRad = thetaCandDeg * .pi / 180.0
+                    let vy0 = vCand * sin(thRad)
+                    let vz0 = vCand * cos(thRad)
+                    let s0 = (radius * candidateOmegaSpin0) / max(vCand, 1.0)
+                    let cl0 = min(0.355, (0.55 * s0) / (0.18 + s0))
+                    let cd0 = aeroSpec.baseCd + 0.21 * s0 + 0.06 * s0 * s0
+                    let ay0 = aeroConst * vCand * (cl0 * vz0 - cd0 * vy0) - g
+                    let az0 = -aeroConst * vCand * (cd0 * vz0 + cl0 * vy0)
+
+                    var obsLossSum = 0.0
+                    for k in 0..<obsTimes.count {
+                        let tk = obsTimes[k]
+                        let yPred = max(0.0, vy0 * tk + 0.5 * ay0 * tk * tk)
+                        let zPred = max(0.05, vz0 * tk + 0.5 * az0 * tk * tk)
+                        let dEtaPred = (yPred + cameraCalibration.horizonTangent * zPred) /
+                            (cameraCalibration.standbackMeters + zPred)
+                        let sigmaEta = 0.024 + 0.14 * tk
+                        let u = abs(dEtaPred - obsDEta[k]) / sigmaEta
+                        let huber = u <= huberDelta
+                            ? (0.5 * u * u)
+                            : (huberDelta * (u - 0.5 * huberDelta))
+                        obsLossSum += huber
+                    }
+                    let meanObsLoss = obsLossSum / Double(max(1, obsTimes.count))
+                    if useManifoldProvisionalPrior {
+                        let manifoldSigmaV = max(3.5, (aeroSpec.maxSpeed - aeroSpec.minSpeed) * 0.28)
+                        let dv = (vCand - aeroSpec.baseSpeed) / manifoldSigmaV
+                        let priorLoss = 0.5 * (dv * dv)
+                        return obsWeight * meanObsLoss + (priorWeightScale ?? 0.0) * priorLoss
+                    }
+                    let dv = (vCand - candidateSpec.baseSpeed) / fixedSigmaV
+                    let dth = (thetaCandDeg - candidateSpec.baseLaunchDeg) / fixedSigmaTheta
+                    let priorLoss = 0.5 * (dv * dv + dth * dth)
+                    if let priorWeightScale {
+                        return obsWeight * meanObsLoss + priorWeightScale * priorLoss
+                    }
+                    return obsWeight * meanObsLoss + priorLoss
                 }
-                let meanObsLoss = obsLossSum / Double(max(1, obsTimes.count))
-                let dv = (vCand - spec.baseSpeed) / sigmaV
-                let dth = (thetaCandDeg - spec.baseLaunchDeg) / sigmaTheta
-                let priorLoss = 0.5 * (dv * dv + dth * dth)
-                return obsWeight * meanObsLoss + priorLoss
-            }
 
-            let coarseStepsV = 14
-            let coarseStepsTheta = 12
-            let stepV = (spec.maxSpeed - spec.minSpeed) / Double(coarseStepsV)
-            let stepTheta = (spec.maxLaunchDeg - spec.minLaunchDeg) / Double(coarseStepsTheta)
+                let stepV = (candidateSpec.maxSpeed - candidateSpec.minSpeed) / Double(coarseStepsV)
+                let stepTheta = (candidateSpec.maxLaunchDeg - candidateSpec.minLaunchDeg) / Double(coarseStepsTheta)
 
-            var bestV = spec.baseSpeed
-            var bestTheta = spec.baseLaunchDeg
-            var bestCost = evaluateMAPCost(vCand: bestV, thetaCandDeg: bestTheta)
+                var bestV = candidateSpec.baseSpeed
+                var bestTheta = candidateSpec.baseLaunchDeg
+                var bestCost = evaluateMAPCost(vCand: bestV, thetaCandDeg: bestTheta)
 
-            for iv in 0...coarseStepsV {
-                let vCand = spec.minSpeed + Double(iv) * stepV
-                for it in 0...coarseStepsTheta {
-                    let thCand = spec.minLaunchDeg + Double(it) * stepTheta
-                    let c = evaluateMAPCost(vCand: vCand, thetaCandDeg: thCand)
-                    if c < bestCost {
-                        bestCost = c
-                        bestV = vCand
-                        bestTheta = thCand
+                for iv in 0...coarseStepsV {
+                    let vCand = candidateSpec.minSpeed + Double(iv) * stepV
+                    for it in 0...coarseStepsTheta {
+                        let thCand = candidateSpec.minLaunchDeg + Double(it) * stepTheta
+                        let c = evaluateMAPCost(vCand: vCand, thetaCandDeg: thCand)
+                        if c < bestCost {
+                            bestCost = c
+                            bestV = vCand
+                            bestTheta = thCand
+                        }
                     }
                 }
-            }
 
-            let fineMinV = max(spec.minSpeed, bestV - stepV)
-            let fineMaxV = min(spec.maxSpeed, bestV + stepV)
-            let fineMinTheta = max(spec.minLaunchDeg, bestTheta - stepTheta)
-            let fineMaxTheta = min(spec.maxLaunchDeg, bestTheta + stepTheta)
-            let fineSteps = 8
-            for iv in 0...fineSteps {
-                let vCand = fineMinV + (fineMaxV - fineMinV) * Double(iv) / Double(fineSteps)
-                for it in 0...fineSteps {
-                    let thCand = fineMinTheta + (fineMaxTheta - fineMinTheta) * Double(it) / Double(fineSteps)
-                    let c = evaluateMAPCost(vCand: vCand, thetaCandDeg: thCand)
-                    if c < bestCost {
-                        bestCost = c
-                        bestV = vCand
-                        bestTheta = thCand
+                let fineMinV = max(candidateSpec.minSpeed, bestV - stepV)
+                let fineMaxV = min(candidateSpec.maxSpeed, bestV + stepV)
+                let fineMinTheta = max(candidateSpec.minLaunchDeg, bestTheta - stepTheta)
+                let fineMaxTheta = min(candidateSpec.maxLaunchDeg, bestTheta + stepTheta)
+                let fineSteps = 8
+                for iv in 0...fineSteps {
+                    let vCand = fineMinV + (fineMaxV - fineMinV) * Double(iv) / Double(fineSteps)
+                    for it in 0...fineSteps {
+                        let thCand = fineMinTheta + (fineMaxTheta - fineMinTheta) * Double(it) / Double(fineSteps)
+                        let c = evaluateMAPCost(vCand: vCand, thetaCandDeg: thCand)
+                        if c < bestCost {
+                            bestCost = c
+                            bestV = vCand
+                            bestTheta = thCand
+                        }
                     }
                 }
+
+                return (
+                    ballSpeedMS: min(candidateSpec.maxSpeed, max(candidateSpec.minSpeed, bestV)),
+                    launchDeg: min(candidateSpec.maxLaunchDeg, max(candidateSpec.minLaunchDeg, bestTheta))
+                )
             }
 
-            ballSpeedMS = min(spec.maxSpeed, max(spec.minSpeed, bestV))
-            launchDeg = min(spec.maxLaunchDeg, max(spec.minLaunchDeg, bestTheta))
+            if isAutoClub {
+                let bandConfig = input.clubBandConfig
+                if obsTimes.count < bandConfig.minObservationFrames {
+                    let resolution = ClubBandClassifier.insufficientObservationsResolution(
+                        observationFrameCount: obsTimes.count
+                    )
+                    clubBandResolution = resolution
+                    spec = ClubCalibration.wideSpec
+                } else {
+                    let wide = ClubCalibration.wideSpec
+                    let provisional = solveMAPSpeedAndLaunch(
+                        using: wide,
+                        useManifoldProvisionalPrior: true,
+                        priorWeightScale: bandConfig.provisionalPriorWeight,
+                        coarseStepsV: max(4, bandConfig.provisionalCoarseStepsV),
+                        coarseStepsTheta: max(4, bandConfig.provisionalCoarseStepsTheta)
+                    )
+                    let resolution = ClubBandClassifier.classify(
+                        provisionalSpeedMS: provisional.ballSpeedMS,
+                        provisionalLaunchDeg: provisional.launchDeg,
+                        observationFrameCount: obsTimes.count,
+                        previousBand: input.previousClubBand,
+                        config: bandConfig
+                    )
+                    clubBandResolution = resolution
+                    if let band = resolution.resolvedBand {
+                        spec = ClubCalibration.spec(for: band)
+                    } else {
+                        spec = wide
+                    }
+                }
+            } else {
+                clubBandResolution = nil
+                spec = ClubCalibration.spec(for: input.club)
+            }
+
+            omegaSpin0 = spec.spinRPM * 2.0 * .pi / 60.0
+            let fitted = solveMAPSpeedAndLaunch(using: spec)
+            ballSpeedMS = fitted.ballSpeedMS
+            launchDeg = fitted.launchDeg
 
             // 水平打ち出し方向角（3Dピンホール逆投影：Δξ_k = tan(ψ) * z_k / (D0 + z_k)）
             let thFit = launchDeg * .pi / 180.0
@@ -1203,13 +1310,16 @@ class MeasurementViewModel: ObservableObject {
             launchDeg: launchDeg,
             directionDeg: directionDeg,
             ballSpeedMS: ballSpeedMS,
-            apexFeet: apexFeet
+            apexFeet: apexFeet,
+            resolvedClubBand: clubBandResolution?.resolvedBand,
+            clubBandConfidence: clubBandResolution?.confidence
         )
 
         return BallisticSimulationResult(
             trajectoryPoints: predictedPoints,
             metrics: resultMetrics,
-            hangTimeSeconds: hangTimeSeconds
+            hangTimeSeconds: hangTimeSeconds,
+            clubBandResolution: clubBandResolution
         )
     }
 
@@ -2007,6 +2117,7 @@ class MeasurementViewModel: ObservableObject {
             isPortraitSpace = false
         }
 
+        let isAutoSelected = (selectedClub == Self.autoClubOption)
         let simInput = BallisticSimulationInput(
             measuredPoints: measuredPoints,
             measuredDurationSeconds: measuredTime,
@@ -2015,10 +2126,28 @@ class MeasurementViewModel: ObservableObject {
             zoomScale: isVideoMode ? 1.0 : currentZoomScale,
             isPortraitSpace: isPortraitSpace,
             sampleTimesSeconds: sampleTimesSeconds,
-            isSyntheticFallback: usedSyntheticFallback
+            isSyntheticFallback: usedSyntheticFallback,
+            previousClubBand: isAutoSelected ? lastResolvedClubBand : nil
         )
 
         let simResult = Self.simulate3DLaserTrajectory(simInput)
+        lastClubBandResolution = simResult.clubBandResolution
+        if isAutoSelected, let resolution = simResult.clubBandResolution {
+            lastResolvedClubBand = resolution.resolvedBand
+            let bandLabel = resolution.resolvedBand?.rawValue ?? "wide_fallback"
+            let provisionalLabel: String
+            if let pv = resolution.provisionalBallSpeedMS,
+               let pt = resolution.provisionalLaunchDeg {
+                provisionalLabel = String(format: "(%.1f m/s, %.1f°)", pv, pt)
+            } else {
+                provisionalLabel = "n/a"
+            }
+            let fallbackLabel = resolution.fallbackReason?.rawValue ?? "none"
+            AppLogger.info(
+                "[AutoClubBand] band=\(bandLabel) confidence=\(String(format: "%.2f", resolution.confidence)) provisional=\(provisionalLabel) obsFrames=\(resolution.observationFrameCount) fallback=\(fallbackLabel)",
+                category: .vision
+            )
+        }
         metrics = simResult.metrics
         simulatedHangTime = simResult.hangTimeSeconds
         tracerPointsNormalized = simResult.trajectoryPoints

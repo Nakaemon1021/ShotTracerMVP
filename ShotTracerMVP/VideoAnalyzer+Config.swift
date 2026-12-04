@@ -24,6 +24,7 @@ nonisolated struct AnalyzerConfig: Sendable, Equatable, Codable {
     var flight: Flight = .default
     var tracking: Tracking = .default
     var shotSamples: ShotSamples = .default
+    var clubBand: ClubBandClassification = .default
 
     /// 現行動作と同一の既定値。
     static let `default` = AnalyzerConfig()
@@ -41,6 +42,7 @@ nonisolated struct AnalyzerConfig: Sendable, Equatable, Codable {
         self.flight = try c.decodeIfPresent(Flight.self, forKey: .flight) ?? d.flight
         self.tracking = try c.decodeIfPresent(Tracking.self, forKey: .tracking) ?? d.tracking
         self.shotSamples = try c.decodeIfPresent(ShotSamples.self, forKey: .shotSamples) ?? d.shotSamples
+        self.clubBand = try c.decodeIfPresent(ClubBandClassification.self, forKey: .clubBand) ?? d.clubBand
     }
 
     /// JSON データから部分上書きデコードする（未指定項目は `default` を維持）。
@@ -696,6 +698,93 @@ nonisolated struct AnalyzerConfig: Sendable, Equatable, Codable {
             self.startGapMin = try c.decodeIfPresent(Double.self, forKey: .startGapMin) ?? d.startGapMin
             self.startGapMax = try c.decodeIfPresent(Double.self, forKey: .startGapMax) ?? d.startGapMax
             self.originIntactGapMax = try c.decodeIfPresent(Double.self, forKey: .originIntactGapMax) ?? d.originIntactGapMax
+        }
+    }
+
+    // MARK: - クラブ「自動（Auto）」選択時のクラブ帯（ClubBand）判定
+
+    nonisolated struct ClubBandClassification: Sendable, Equatable, Codable {
+        /// クラブ帯判定に必要な打球後の最小有効観測フレーム数（原点除く）。
+        /// 根拠: 打球後1フレームのみでは単眼2Dの仰角変化率から初速と打ち出し角を分離できないため、最低2フレーム（計3点）を要求する。
+        var minObservationFrames: Int = 2
+        /// 観測フレーム数による信頼度係数が飽和（1.0）に達する打球後フレーム数。
+        /// 根拠: 60fps撮影で約67ms（4フレーム）の実測追尾が得られれば初期上昇曲率の観測として十分とみなす。
+        var fullConfidenceObservationFrames: Int = 4
+
+        /// 第1段階（全クラブ広範囲での暫定推定）におけるロフト-初速多様体正則化の重み係数。
+        /// 根拠: 打ち出し角方向は一様事前分布（偏りゼロ）としつつ、単眼2D奥行-初速トレードオフの不定性のみを既存7番手補間曲線への微弱正則化(0.04)で解消する。
+        var provisionalPriorWeight: Double = 0.04
+        /// 第1段階（広範囲探索 22.0〜74.0 m/s, 8.5°〜35.0°）の粗探索グリッド分割数。
+        /// 根拠: 単一番手時（14×12、幅約28 m/s・9°）と同等の刻み分解能（約2.0 m/s・1.1°）を全クラブ包絡幅でも維持する。
+        var provisionalCoarseStepsV: Int = 26
+        var provisionalCoarseStepsTheta: Int = 24
+
+        /// `driver`（Driver, 3W）と `mid`（5W〜7I）の初速境界 [m/s]。
+        /// 根拠: ClubCalibration の隣接番手 `3W.baseSpeed (56.2)` と `5W.baseSpeed (53.0)` の算術中間値 `(56.2 + 53.0) / 2 = 54.6`。
+        var driverMidSpeedBoundaryMS: Double = 54.6
+        /// `mid`（5W〜7I）と `short`（9I, PW, SW）の初速境界 [m/s]。
+        /// 根拠: ClubCalibration の隣接番手 `7I.baseSpeed (45.2)` と `9I.baseSpeed (41.2)` の算術中間値 `(45.2 + 41.2) / 2 = 43.2`。
+        var midShortSpeedBoundaryMS: Double = 43.2
+
+        /// `driver`（Driver, 3W）と `mid`（5W〜7I）の打ち出し角境界 [deg]。
+        /// 根拠: ClubCalibration の隣接番手 `3W.baseLaunchDeg (13.8)` と `5W.baseLaunchDeg (15.0)` の算術中間値 `(13.8 + 15.0) / 2 = 14.4`。
+        var driverMidLaunchBoundaryDeg: Double = 14.4
+        /// `mid`（5W〜7I）と `short`（9I, PW, SW）の打ち出し角境界 [deg]。
+        /// 根拠: ClubCalibration の隣接番手 `7I.baseLaunchDeg (18.8)` と `9I.baseLaunchDeg (22.4)` の算術中間値 `(18.8 + 22.4) / 2 = 20.6`。
+        var midShortLaunchBoundaryDeg: Double = 20.6
+
+        /// 境界マージン正規化用の初速スケール [m/s]。
+        /// 根拠: 境界隣接ギャップ `3W-5W (3.2 m/s)` と `7I-9I (4.0 m/s)` の平均幅 `(3.2 + 4.0) / 2 = 3.6`。
+        var speedMarginScaleMS: Double = 3.6
+        /// 境界マージン正規化用の打ち出し角スケール [deg]。
+        /// 根拠: 境界隣接ギャップ `3W-5W (1.2°)` と `7I-9I (3.6°)` の平均幅 `(1.2 + 3.6) / 2 = 2.4`。
+        var launchMarginScaleDeg: Double = 2.4
+
+        /// 境界判定における正規化初速マージンと正規化打ち出し角マージンの合成重み。
+        /// 根拠: 単眼2D逆投影では打ち出し角の識別性と初速感度が相補的であるため等重み（0.50 : 0.50）とする。
+        var speedWeight: Double = 0.50
+        var launchWeight: Double = 0.50
+
+        /// 前回確定帯を維持する方向へ境界をシフトさせるヒステリシス幅（初速 [m/s] / 打ち出し角 [deg]）。
+        /// 根拠: 最小隣接番手間ギャップ（3W-5W: 3.2 m/s, 1.2°）の約1/4〜1/3とし、実番手変更時は追従しつつ境界直上のチャタリングを抑制する。
+        var speedHysteresisMS: Double = 0.8
+        var launchHysteresisDeg: Double = 0.35
+
+        /// 実効境界からの正規化マージン絶対値がこの閾値未満なら「境界付近で曖昧」とみなして広範囲事前分布へフォールバックする。
+        /// 根拠: 隣接番手基準値での最小マージン（3W/5W で ±0.347、ヒステリシス逆側でも ±0.163）より内側のデッドバンド（0.12）。
+        var ambiguousMarginThreshold: Double = 0.12
+        /// 正規化初速マージンと正規化打ち出し角マージンの乖離 `|m_v - m_θ|` の許容上限。
+        /// 根拠: 正常な全7番手では乖離が約1.2以下となる一方、誤追跡等で「高初速かつ高打ち出し角」のように2番手以上矛盾する場合は広範囲へフォールバックする。
+        var maxSpeedLaunchDisagreement: Double = 2.5
+        /// 帯確定に必要な最小信頼度（0〜1）。これ未満の場合は広範囲事前分布へフォールバックする。
+        /// 根拠: デッドバンド直外の最小有効マージン（約0.15〜0.18）に対応する信頼度下限。
+        var minConfidenceForBandLock: Double = 0.15
+
+        static let `default` = ClubBandClassification()
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let d = Self.default
+            self.minObservationFrames = try c.decodeIfPresent(Int.self, forKey: .minObservationFrames) ?? d.minObservationFrames
+            self.fullConfidenceObservationFrames = try c.decodeIfPresent(Int.self, forKey: .fullConfidenceObservationFrames) ?? d.fullConfidenceObservationFrames
+            self.provisionalPriorWeight = try c.decodeIfPresent(Double.self, forKey: .provisionalPriorWeight) ?? d.provisionalPriorWeight
+            self.provisionalCoarseStepsV = try c.decodeIfPresent(Int.self, forKey: .provisionalCoarseStepsV) ?? d.provisionalCoarseStepsV
+            self.provisionalCoarseStepsTheta = try c.decodeIfPresent(Int.self, forKey: .provisionalCoarseStepsTheta) ?? d.provisionalCoarseStepsTheta
+            self.driverMidSpeedBoundaryMS = try c.decodeIfPresent(Double.self, forKey: .driverMidSpeedBoundaryMS) ?? d.driverMidSpeedBoundaryMS
+            self.midShortSpeedBoundaryMS = try c.decodeIfPresent(Double.self, forKey: .midShortSpeedBoundaryMS) ?? d.midShortSpeedBoundaryMS
+            self.driverMidLaunchBoundaryDeg = try c.decodeIfPresent(Double.self, forKey: .driverMidLaunchBoundaryDeg) ?? d.driverMidLaunchBoundaryDeg
+            self.midShortLaunchBoundaryDeg = try c.decodeIfPresent(Double.self, forKey: .midShortLaunchBoundaryDeg) ?? d.midShortLaunchBoundaryDeg
+            self.speedMarginScaleMS = try c.decodeIfPresent(Double.self, forKey: .speedMarginScaleMS) ?? d.speedMarginScaleMS
+            self.launchMarginScaleDeg = try c.decodeIfPresent(Double.self, forKey: .launchMarginScaleDeg) ?? d.launchMarginScaleDeg
+            self.speedWeight = try c.decodeIfPresent(Double.self, forKey: .speedWeight) ?? d.speedWeight
+            self.launchWeight = try c.decodeIfPresent(Double.self, forKey: .launchWeight) ?? d.launchWeight
+            self.speedHysteresisMS = try c.decodeIfPresent(Double.self, forKey: .speedHysteresisMS) ?? d.speedHysteresisMS
+            self.launchHysteresisDeg = try c.decodeIfPresent(Double.self, forKey: .launchHysteresisDeg) ?? d.launchHysteresisDeg
+            self.ambiguousMarginThreshold = try c.decodeIfPresent(Double.self, forKey: .ambiguousMarginThreshold) ?? d.ambiguousMarginThreshold
+            self.maxSpeedLaunchDisagreement = try c.decodeIfPresent(Double.self, forKey: .maxSpeedLaunchDisagreement) ?? d.maxSpeedLaunchDisagreement
+            self.minConfidenceForBandLock = try c.decodeIfPresent(Double.self, forKey: .minConfidenceForBandLock) ?? d.minConfidenceForBandLock
         }
     }
 }
