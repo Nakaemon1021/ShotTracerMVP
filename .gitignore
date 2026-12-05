@@ -17,6 +17,7 @@ xcuserdata/
 
 # Test regression CSV outputs
 video_regression_results.csv
+ShotTracerMVPTests/TestVideos/video_regression_results.csv
 
 # Swift Package Manager
 .swiftpm/

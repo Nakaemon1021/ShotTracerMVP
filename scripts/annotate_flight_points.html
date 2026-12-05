@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShotTracer GroundTruth FlightPoints Annotator</title>
+  <style>
+    :root {
+      --bg: #0c1424;
+      --panel: #152238;
+      --border: #2a3f63;
+      --text: #e8eef7;
+      --muted: #98abc6;
+      --accent: #38bdf8;
+      --green: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    h1 { font-size: 18px; margin: 0 0 12px; }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 360px;
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 1080px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    button, select, input[type="number"] {
+      background: #0f1a2c;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+    }
+    button { cursor: pointer; }
+    button:hover { border-color: var(--accent); }
+    button.active-mode {
+      background: #134e4a;
+      border-color: var(--green);
+      font-weight: 600;
+    }
+    button.primary {
+      background: #0369a1;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    .stage-wrap {
+      position: relative;
+      display: inline-block;
+      max-width: 100%;
+      background: #000;
+      border-radius: 6px;
+      overflow: hidden;
+      line-height: 0;
+    }
+    video {
+      display: block;
+      max-width: 100%;
+      max-height: 74vh;
+      width: auto;
+      height: auto;
+    }
+    canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      cursor: crosshair;
+    }
+    .status-bar {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .field-grid label {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .points-list {
+      max-height: 220px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .point-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 4px 6px;
+      border-bottom: 1px solid rgba(255,255,255,0.06);
+    }
+    .point-row:last-child { border-bottom: none; }
+    .point-row button {
+      padding: 2px 6px;
+      font-size: 11px;
+      color: #fca5a5;
+      border-color: rgba(239, 68, 68, 0.4);
+    }
+    textarea {
+      width: 100%;
+      height: 220px;
+      background: #09101d;
+      color: #bae6fd;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      resize: vertical;
+    }
+    .hint {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.5;
+      margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+  <h1>ShotTracer 正解データ作成ツール（startPoint / flightPoints）</h1>
+  <div class="layout">
+    <div class="card">
+      <div class="toolbar">
+        <label>動画: <input type="file" id="videoInput" accept="video/mp4,video/quicktime,video/x-m4v,.mp4,.mov,.m4v" /></label>
+        <label>既存JSON読込: <input type="file" id="jsonInput" accept="application/json,.json" /></label>
+      </div>
+      <div class="toolbar">
+        <button id="modeStartBtn" class="active-mode" type="button">① アドレス球 (startPoint)</button>
+        <button id="modeFlightBtn" type="button">② 飛球点追加 (flightPoints)</button>
+        <span style="flex:1"></span>
+        <button id="stepBack10Btn" type="button">-10f</button>
+        <button id="stepBack1Btn" type="button">-1f (←)</button>
+        <button id="playPauseBtn" type="button">再生/一時停止 (Space)</button>
+        <button id="stepFwd1Btn" type="button">+1f (→)</button>
+        <button id="stepFwd10Btn" type="button">+10f</button>
+      </div>
+
+      <div class="stage-wrap">
+        <video id="video" playsinline preload="metadata"></video>
+        <canvas id="overlay"></canvas>
+      </div>
+
+      <div class="status-bar">
+        <span id="timeReadout">t = 0.0000 s (frame ≈ 0)</span>
+        <span id="cursorReadout">cursor: x = -, y = - (normalized top-left)</span>
+        <span id="resReadout">video: - × -</span>
+      </div>
+      <div class="hint">
+        使い方: 動画を読み込み → アドレス時の静止ボールをクリックして <code>startPoint</code> を記録 → 「② 飛球点追加」に切り替え、インパクト後のフレームを <code>←</code> / <code>→</code> キーで1コマ送りしながら飛球中心をクリック → 右パネルから <code>&lt;動画名&gt;.json</code> を保存します。
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="field-grid">
+        <label>Club
+          <select id="clubSelect">
+            <option value="Driver">Driver</option>
+            <option value="3W">3W</option>
+            <option value="5W">5W</option>
+            <option value="7I" selected>7I</option>
+            <option value="8I">8I</option>
+            <option value="9I">9I</option>
+            <option value="PW">PW</option>
+            <option value="SW">SW</option>
+          </select>
+        </label>
+        <label>Split
+          <select id="splitSelect">
+            <option value="eval" selected>eval</option>
+            <option value="tune">tune</option>
+          </select>
+        </label>
+        <label>FPS（コマ送り基準）
+          <input type="number" id="fpsInput" value="60" min="1" max="240" step="0.01" />
+        </label>
+        <label>hasShot
+          <select id="hasShotSelect">
+            <option value="true" selected>true（打球あり）</option>
+            <option value="false">false（負例）</option>
+          </select>
+        </label>
+      </div>
+
+      <div style="font-size:12px;color:var(--muted);margin-bottom:4px;">登録済み flightPoints（時刻順）</div>
+      <div class="points-list" id="pointsList"></div>
+
+      <div class="toolbar">
+        <button id="clearFlightBtn" type="button">flightPoints 全消去</button>
+        <span style="flex:1"></span>
+        <button id="copyJsonBtn" type="button">JSONコピー</button>
+        <button id="downloadJsonBtn" class="primary" type="button">JSON保存</button>
+      </div>
+
+      <textarea id="jsonOutput" readonly></textarea>
+    </div>
+  </div>
+
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('overlay');
+    const ctx = canvas.getContext('2d');
+
+    let currentVideoBaseName = 'ground_truth';
+    let mode = 'start';
+    let state = {
+      startPoint: { x: 0.5000, y: 0.7200 },
+      flightPoints: [],
+      hasShot: true,
+      isNegative: false,
+      split: 'eval',
+      club: '7I',
+      coordinateSpace: 'normalized'
+    };
+
+    const round4 = (v) => Math.round(v * 10000) / 10000;
+    const getFPS = () => Math.max(1, parseFloat(document.getElementById('fpsInput').value) || 60);
+
+    function setMode(nextMode) {
+      mode = nextMode;
+      document.getElementById('modeStartBtn').classList.toggle('active-mode', mode === 'start');
+      document.getElementById('modeFlightBtn').classList.toggle('active-mode', mode === 'flight');
+    }
+
+    document.getElementById('modeStartBtn').addEventListener('click', () => setMode('start'));
+    document.getElementById('modeFlightBtn').addEventListener('click', () => setMode('flight'));
+
+    document.getElementById('videoInput').addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      currentVideoBaseName = file.name.replace(/\.[^.]+$/, '');
+      video.src = URL.createObjectURL(file);
+      video.load();
+    });
+
+    document.getElementById('jsonInput').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        if (parsed.startPoint) state.startPoint = parsed.startPoint;
+        if (Array.isArray(parsed.flightPoints)) state.flightPoints = parsed.flightPoints;
+        if (typeof parsed.hasShot === 'boolean') {
+          state.hasShot = parsed.hasShot;
+          document.getElementById('hasShotSelect').value = String(parsed.hasShot);
+        }
+        if (parsed.split) {
+          state.split = parsed.split;
+          document.getElementById('splitSelect').value = parsed.split;
+        }
+        if (parsed.club) {
+          state.club = parsed.club;
+          document.getElementById('clubSelect').value = parsed.club;
+        }
+        syncAll();
+      } catch (err) {
+        alert('JSONの読み込みに失敗しました: ' + err.message);
+      }
+    });
+
+    video.addEventListener('loadedmetadata', () => {
+      canvas.width = video.videoWidth || 1920;
+      canvas.height = video.videoHeight || 1080;
+      document.getElementById('resReadout').textContent = `video: ${video.videoWidth} × ${video.videoHeight}`;
+      updateTimeReadout();
+      drawOverlay();
+    });
+
+    video.addEventListener('timeupdate', () => { updateTimeReadout(); drawOverlay(); });
+    video.addEventListener('seeked', () => { updateTimeReadout(); drawOverlay(); });
+
+    function updateTimeReadout() {
+      const t = video.currentTime || 0;
+      const frame = Math.round(t * getFPS());
+      document.getElementById('timeReadout').textContent = `t = ${t.toFixed(4)} s (frame ≈ ${frame})`;
+    }
+
+    function stepFrames(deltaFrames) {
+      video.pause();
+      const dt = deltaFrames / getFPS();
+      video.currentTime = Math.min(Math.max(0, (video.currentTime || 0) + dt), video.duration || 0);
+    }
+
+    document.getElementById('stepBack10Btn').addEventListener('click', () => stepFrames(-10));
+    document.getElementById('stepBack1Btn').addEventListener('click', () => stepFrames(-1));
+    document.getElementById('stepFwd1Btn').addEventListener('click', () => stepFrames(1));
+    document.getElementById('stepFwd10Btn').addEventListener('click', () => stepFrames(10));
+    document.getElementById('playPauseBtn').addEventListener('click', () => {
+      if (video.paused) video.play(); else video.pause();
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+      if (e.key === 'ArrowLeft') { e.preventDefault(); stepFrames(e.shiftKey ? -10 : -1); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); stepFrames(e.shiftKey ? 10 : 1); }
+      else if (e.key === ' ') { e.preventDefault(); if (video.paused) video.play(); else video.pause(); }
+    });
+
+    function normalizedFromEvent(e) {
+      const rect = canvas.getBoundingClientRect();
+      const x = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const y = Math.min(1, Math.max(0, (e.clientY - rect.top) / Math.max(1, rect.height)));
+      return { x: round4(x), y: round4(y) };
+    }
+
+    canvas.addEventListener('mousemove', (e) => {
+      const pt = normalizedFromEvent(e);
+      document.getElementById('cursorReadout').textContent =
+        `cursor: x = ${pt.x.toFixed(4)}, y = ${pt.y.toFixed(4)} (normalized top-left)`;
+    });
+
+    canvas.addEventListener('click', (e) => {
+      if (!video.videoWidth) return;
+      const pt = normalizedFromEvent(e);
+      if (mode === 'start') {
+        state.startPoint = pt;
+      } else {
+        const t = round4(video.currentTime || 0);
+        const existingIdx = state.flightPoints.findIndex((p) => Math.abs((p.timeSeconds ?? -1) - t) < 0.002);
+        const sample = { timeSeconds: t, x: pt.x, y: pt.y };
+        if (existingIdx >= 0) state.flightPoints[existingIdx] = sample;
+        else state.flightPoints.push(sample);
+        state.flightPoints.sort((a, b) => (a.timeSeconds ?? 0) - (b.timeSeconds ?? 0));
+      }
+      syncAll();
+    });
+
+    ['clubSelect', 'splitSelect', 'hasShotSelect'].forEach((id) => {
+      document.getElementById(id).addEventListener('change', syncAll);
+    });
+
+    document.getElementById('clearFlightBtn').addEventListener('click', () => {
+      state.flightPoints = [];
+      syncAll();
+    });
+
+    document.getElementById('copyJsonBtn').addEventListener('click', async () => {
+      await navigator.clipboard.writeText(document.getElementById('jsonOutput').value);
+    });
+
+    document.getElementById('downloadJsonBtn').addEventListener('click', () => {
+      const blob = new Blob([document.getElementById('jsonOutput').value], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${currentVideoBaseName}.json`;
+      a.click();
+    });
+
+    function drawOverlay() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (!canvas.width || !canvas.height) return;
+
+      if (state.flightPoints.length > 0) {
+        ctx.save();
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = Math.max(2, canvas.width * 0.002);
+        ctx.beginPath();
+        ctx.moveTo(state.startPoint.x * canvas.width, state.startPoint.y * canvas.height);
+        for (const fp of state.flightPoints) {
+          ctx.lineTo(fp.x * canvas.width, fp.y * canvas.height);
+        }
+        ctx.stroke();
+
+        state.flightPoints.forEach((fp, idx) => {
+          const px = fp.x * canvas.width;
+          const py = fp.y * canvas.height;
+          const isCurrent = fp.timeSeconds != null && Math.abs(fp.timeSeconds - (video.currentTime || 0)) < (0.6 / getFPS());
+          ctx.fillStyle = isCurrent ? '#facc15' : '#38bdf8';
+          ctx.beginPath();
+          ctx.arc(px, py, Math.max(5, canvas.width * 0.004), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.font = `${Math.max(14, Math.round(canvas.width * 0.012))}px sans-serif`;
+          ctx.fillText(`#${idx + 1}`, px + 8, py - 8);
+        });
+        ctx.restore();
+      }
+
+      const sx = state.startPoint.x * canvas.width;
+      const sy = state.startPoint.y * canvas.height;
+      const r = Math.max(10, canvas.width * 0.008);
+      ctx.save();
+      ctx.strokeStyle = '#22c55e';
+      ctx.lineWidth = Math.max(2, canvas.width * 0.002);
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.moveTo(sx - r * 1.6, sy);
+      ctx.lineTo(sx + r * 1.6, sy);
+      ctx.moveTo(sx, sy - r * 1.6);
+      ctx.lineTo(sx, sy + r * 1.6);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function syncAll() {
+      state.club = document.getElementById('clubSelect').value;
+      state.split = document.getElementById('splitSelect').value;
+      state.hasShot = document.getElementById('hasShotSelect').value === 'true';
+      state.isNegative = !state.hasShot;
+
+      const listEl = document.getElementById('pointsList');
+      listEl.innerHTML = '';
+      if (state.flightPoints.length === 0) {
+        listEl.innerHTML = '<div style="color:var(--muted);padding:6px;">未登録（飛球点追加モードで画面をクリック）</div>';
+      } else {
+        state.flightPoints.forEach((fp, idx) => {
+          const row = document.createElement('div');
+          row.className = 'point-row';
+          const label = fp.timeSeconds != null ? `t=${fp.timeSeconds.toFixed(4)}s` : `f=${fp.frame}`;
+          const span = document.createElement('span');
+          span.style.cursor = 'pointer';
+          span.textContent = `#${idx + 1} ${label} (${fp.x.toFixed(4)}, ${fp.y.toFixed(4)})`;
+          span.addEventListener('click', () => {
+            if (fp.timeSeconds != null) { video.pause(); video.currentTime = fp.timeSeconds; }
+          });
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.textContent = '削除';
+          delBtn.addEventListener('click', () => {
+            state.flightPoints.splice(idx, 1);
+            syncAll();
+          });
+          row.appendChild(span);
+          row.appendChild(delBtn);
+          listEl.appendChild(row);
+        });
+      }
+
+      document.getElementById('jsonOutput').value = JSON.stringify(state, null, 2) + '\n';
+      drawOverlay();
+    }
+
+    syncAll();
+  </script>
+</body>
+</html>

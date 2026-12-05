@@ -473,6 +473,8 @@ nonisolated struct AnalyzerConfig: Sendable, Equatable, Codable {
         var coreMLMinConfidence: Float = 0.25
         /// Core ML 候補を受け入れる探索ボックスの外側マージン（正規化）
         var searchBoxInset: Double = 0.02
+        /// Core ML 推論時に 640x640 相当の regionOfInterest クロップを適用するか
+        var useCrop640ROI: Bool = true
 
         /// 打ち出しコリドー（ボール消失中の飛球候補）: 最小 / 最大の上昇量、水平許容の比率と下限（正規化）
         var corridorMinDy: Double = 0.055
@@ -555,6 +557,7 @@ nonisolated struct AnalyzerConfig: Sendable, Equatable, Codable {
             let d = Self.default
             self.coreMLMinConfidence = try c.decodeIfPresent(Float.self, forKey: .coreMLMinConfidence) ?? d.coreMLMinConfidence
             self.searchBoxInset = try c.decodeIfPresent(Double.self, forKey: .searchBoxInset) ?? d.searchBoxInset
+            self.useCrop640ROI = try c.decodeIfPresent(Bool.self, forKey: .useCrop640ROI) ?? d.useCrop640ROI
             self.corridorMinDy = try c.decodeIfPresent(Double.self, forKey: .corridorMinDy) ?? d.corridorMinDy
             self.corridorMaxDy = try c.decodeIfPresent(Double.self, forKey: .corridorMaxDy) ?? d.corridorMaxDy
             self.corridorDxFactor = try c.decodeIfPresent(Double.self, forKey: .corridorDxFactor) ?? d.corridorDxFactor

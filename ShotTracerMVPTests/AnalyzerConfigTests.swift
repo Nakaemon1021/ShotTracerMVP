@@ -133,6 +133,7 @@ struct AnalyzerConfigTests {
         let f = AnalyzerConfig.default.flight
         #expect(f.coreMLMinConfidence == 0.25)
         #expect(f.searchBoxInset == 0.02)
+        #expect(f.useCrop640ROI == true)
         #expect(f.corridorMinDy == 0.055)
         #expect(f.corridorMaxDy == 0.46)
         #expect(f.corridorDxFactor == 0.28)
@@ -244,7 +245,7 @@ struct AnalyzerConfigTests {
         // 部分上書き（未指定項目は .default を維持、CMTime は秒数 Double でも指定可能）
         let partialJSON = """
         {
-          "flight": { "coreMLMinConfidence": 0.35 },
+          "flight": { "coreMLMinConfidence": 0.35, "useCrop640ROI": false },
           "sampling": { "analysisFrameInterval": 0.05 },
           "burst": { "impactBurstDuration": { "value": 4, "timescale": 10 } },
           "clubBand": { "driverMidSpeedBoundaryMS": 55.0, "speedHysteresisMS": 1.0 }
@@ -252,6 +253,7 @@ struct AnalyzerConfigTests {
         """
         let partial = try AnalyzerConfig.decodeJSON(from: Data(partialJSON.utf8))
         #expect(partial.flight.coreMLMinConfidence == 0.35)
+        #expect(partial.flight.useCrop640ROI == false)
         #expect(partial.flight.searchBoxInset == AnalyzerConfig.default.flight.searchBoxInset)
         #expect(abs(CMTimeGetSeconds(partial.sampling.analysisFrameInterval) - 0.05) < 1e-6)
         #expect(partial.sampling.flightLumaWidth == 112)

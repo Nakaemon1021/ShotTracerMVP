@@ -272,7 +272,7 @@ nonisolated struct ClubBandResolution: Codable, Equatable, Sendable {
     let observationFrameCount: Int
 }
 
-extension ClubCalibration {
+nonisolated extension ClubCalibration {
     /// クラブ未指定（自動判定）を表す選択値。
     static let autoOption = "Auto"
 

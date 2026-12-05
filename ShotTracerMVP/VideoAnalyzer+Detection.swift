@@ -141,6 +141,28 @@ nonisolated extension VideoAnalyzer {
             )
         }
 
+        let searchInset = CGFloat(config.searchBoxInset)
+        let acceptedSearchBox = searchBox
+            .insetBy(dx: -searchInset, dy: -searchInset)
+            .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+
+        let fullFrameROI = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let activeROI: CGRect
+        if config.useCrop640ROI {
+            let orientedSize = GolfBallDetectorService.orientedImageSize(
+                for: pixelBuffer,
+                orientation: orientation
+            )
+            activeROI = GolfBallDetectorService.crop640RegionOfInterest(
+                around: acceptedSearchBox,
+                orientedImageSize: orientedSize
+            )
+        } else {
+            activeROI = fullFrameROI
+        }
+        request.regionOfInterest = activeROI
+        defer { request.regionOfInterest = fullFrameROI }
+
         do {
             try VNImageRequestHandler(
                 cvPixelBuffer: pixelBuffer,
@@ -154,11 +176,6 @@ nonisolated extension VideoAnalyzer {
             )
         }
 
-        let searchInset = CGFloat(config.searchBoxInset)
-        let acceptedSearchBox = searchBox
-            .insetBy(dx: -searchInset, dy: -searchInset)
-            .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
-
         let observations = request.results as? [VNRecognizedObjectObservation] ?? []
         var diagnostics: [String] = []
         var candidates: [(box: CGRect, confidence: VNConfidence)] = []
@@ -171,7 +188,10 @@ nonisolated extension VideoAnalyzer {
             let labels = observation.labels.map {
                 "\($0.identifier):\(String(format: "%.3f", $0.confidence))"
             }.joined(separator: ",")
-            let box = observation.boundingBox
+            let box = GolfBallDetectorService.unnormalizeBoundingBox(
+                observation.boundingBox,
+                fromRegionOfInterest: activeROI
+            )
             let normalizedLabel = observation.labels.first?.identifier
                 .lowercased()
                 .replacingOccurrences(of: " ", with: "_")

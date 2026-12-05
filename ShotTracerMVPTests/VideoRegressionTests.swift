@@ -388,15 +388,17 @@ struct VideoRegressionTests {
         preferredDirectoryURL: URL,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> URL {
-        if let explicitPath = environment["TEST_VIDEO_CSV_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicitPath.isEmpty {
-            let explicitURL = URL(fileURLWithPath: (explicitPath as NSString).expandingTildeInPath)
-            try FileManager.default.createDirectory(
-                at: explicitURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try csvContent.write(to: explicitURL, atomically: true, encoding: .utf8)
-            return explicitURL
+        for key in ["TEST_VIDEO_CSV_PATH", "TEST_RUNNER_TEST_VIDEO_CSV_PATH"] {
+            if let explicitPath = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !explicitPath.isEmpty {
+                let explicitURL = URL(fileURLWithPath: (explicitPath as NSString).expandingTildeInPath)
+                try FileManager.default.createDirectory(
+                    at: explicitURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try csvContent.write(to: explicitURL, atomically: true, encoding: .utf8)
+                return explicitURL
+            }
         }
 
         let candidateInVideoDir = preferredDirectoryURL.appendingPathComponent("video_regression_results.csv")
@@ -589,19 +591,61 @@ struct VideoRegressionTests {
             )
             evaluations.append(eval)
 
+            let trajSummary = output.trajectory.map {
+                String(
+                    format: "(t=%.4f,x=%.4f,y=%.4f%@)",
+                    $0.presentationTimeSeconds,
+                    $0.point.x,
+                    $0.point.y,
+                    $0.isSynthetic ? ",syn" : ""
+                )
+            }.joined(separator: " -> ")
+            print(
+                String(
+                    format: "🎬 [VideoRegressionTests] %@ detected=%@ route=%@ shotTime=%.4fs tracked=%d errPx=%@ proc=%.3fs traj=[%@]",
+                    videoURL.lastPathComponent,
+                    output.isShotDetected ? "true" : "false",
+                    output.detectionRoute ?? "none",
+                    output.shotTimeSeconds,
+                    eval.trackedFrameCount,
+                    eval.trajectoryErrorPx.map { String(format: "%.2f", $0) } ?? "nil",
+                    output.processingTimeSeconds,
+                    trajSummary
+                )
+            )
+
             if gt.split == .eval,
                gt.isPositiveShotCase,
                output.isShotDetected,
                output.trajectory.count >= 2 {
                 let isPortrait = output.orientedVideoSize.height > output.orientedVideoSize.width
-                evalAutoVsManualSamples.append(
-                    AutoVsManualShotSample(
-                        club: gt.club,
-                        trajectory: output.trajectory,
-                        nominalFPS: max(1.0, output.nominalFPS),
-                        isPortraitSpace: isPortrait
-                    )
+                let shotSample = AutoVsManualShotSample(
+                    club: gt.club,
+                    trajectory: output.trajectory,
+                    nominalFPS: max(1.0, output.nominalFPS),
+                    isPortraitSpace: isPortrait
                 )
+                evalAutoVsManualSamples.append(shotSample)
+
+                if let singleComp = Self.evaluateAutoVsManualClubComparison(
+                    samples: [shotSample],
+                    clubBandConfig: config.clubBand,
+                    isSyntheticSubstitute: false
+                ) {
+                    print(
+                        String(
+                            format: "🏌️ [ClubBand AutoVsManual] %@ club=%@ bandMatch=%@ fallbackRate=%.2f conf=%@ |Δcarry|=%.2fyd |Δspeed|=%.2fm/s |Δlaunch|=%.2f°",
+                            videoURL.lastPathComponent,
+                            gt.club,
+                            singleComp.clubBandMatchRate.map { String(format: "%.2f", $0) } ?? "N/A(unmapped-club)",
+                            singleComp.fallbackRate ?? 0.0,
+                            singleComp.meanClubBandConfidence.map { String(format: "%.3f", $0) } ?? "nil",
+                            singleComp.meanAbsCarryDiffYards ?? 0.0,
+                            singleComp.meanAbsBallSpeedDiffMS ?? 0.0,
+                            singleComp.meanAbsLaunchDiffDeg ?? 0.0
+                        )
+                    )
+                }
             }
         }
 

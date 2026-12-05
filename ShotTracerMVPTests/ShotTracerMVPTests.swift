@@ -10,7 +10,9 @@ import UIKit
 import Testing
 import CoreGraphics
 import CoreMedia
+import CoreVideo
 import ImageIO
+import Vision
 @testable import ShotTracerMVP
 
 @MainActor
@@ -1120,6 +1122,266 @@ struct ShotTracerMVPTests {
         #expect(firm7I.metrics.carryYards > soft7I.metrics.carryYards + 10.0)
         #expect(soft7I.metrics.directionDeg < -0.2)
         #expect(firm7I.metrics.directionDeg > 0.2)
+    }
+
+    @Test func crop640ROIPreservesFieldOfViewAcrossResolutionsAndClampsEdges() {
+        let smallBox = CGRect(x: 0.45, y: 0.45, width: 0.10, height: 0.10)
+
+        // 1. 1080p / 4K の縦横4解像度で実ピクセル幅・高さと正規化画角比が期待値と一致すること
+        let resolutionExpectations: [(size: CGSize, expectedSpanPx: CGFloat)] = [
+            (CGSize(width: 1920, height: 1080), 640.0),
+            (CGSize(width: 1080, height: 1920), 640.0),
+            (CGSize(width: 3840, height: 2160), 1280.0),
+            (CGSize(width: 2160, height: 3840), 1280.0)
+        ]
+        for item in resolutionExpectations {
+            let roi = GolfBallDetectorService.crop640RegionOfInterest(
+                around: smallBox,
+                orientedImageSize: item.size
+            )
+            #expect(abs(roi.width * item.size.width - item.expectedSpanPx) < 1e-4)
+            #expect(abs(roi.height * item.size.height - item.expectedSpanPx) < 1e-4)
+            #expect(abs(roi.midX - 0.50) < 1e-6)
+            #expect(abs(roi.midY - 0.50) < 1e-6)
+        }
+
+        // 1080p と 4K で同一の正規化画角比になること（横・縦それぞれ）
+        let roi1080Landscape = GolfBallDetectorService.crop640RegionOfInterest(
+            around: smallBox,
+            orientedImageSize: CGSize(width: 1920, height: 1080)
+        )
+        let roi4KLandscape = GolfBallDetectorService.crop640RegionOfInterest(
+            around: smallBox,
+            orientedImageSize: CGSize(width: 3840, height: 2160)
+        )
+        #expect(abs(roi4KLandscape.width - roi1080Landscape.width) < 1e-9)
+        #expect(abs(roi4KLandscape.height - roi1080Landscape.height) < 1e-9)
+
+        let roi1080Portrait = GolfBallDetectorService.crop640RegionOfInterest(
+            around: smallBox,
+            orientedImageSize: CGSize(width: 1080, height: 1920)
+        )
+        let roi4KPortrait = GolfBallDetectorService.crop640RegionOfInterest(
+            around: smallBox,
+            orientedImageSize: CGSize(width: 2160, height: 3840)
+        )
+        #expect(abs(roi4KPortrait.width - roi1080Portrait.width) < 1e-9)
+        #expect(abs(roi4KPortrait.height - roi1080Portrait.height) < 1e-9)
+
+        // 全8向きでの orientedImageSize 入れ替え検証
+        for orientation in [CGImagePropertyOrientation.up, .down, .upMirrored, .downMirrored] {
+            let s = GolfBallDetectorService.orientedImageSize(
+                pixelBufferWidth: 1920,
+                pixelBufferHeight: 1080,
+                orientation: orientation
+            )
+            #expect(s == CGSize(width: 1920, height: 1080))
+        }
+        for orientation in [CGImagePropertyOrientation.left, .right, .leftMirrored, .rightMirrored] {
+            let s = GolfBallDetectorService.orientedImageSize(
+                pixelBufferWidth: 1920,
+                pixelBufferHeight: 1080,
+                orientation: orientation
+            )
+            #expect(s == CGSize(width: 1080, height: 1920))
+        }
+
+        // 2. 画面端（四隅・枠外はみ出し）でも [0, 1] 範囲内に厳密収まり width/height を維持すること
+        let fullFrame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let cornerTargets = [
+            CGRect(x: 0.0, y: 0.0, width: 0.05, height: 0.05),
+            CGRect(x: 0.96, y: 0.0, width: 0.04, height: 0.04),
+            CGRect(x: 0.0, y: 0.96, width: 0.04, height: 0.04),
+            CGRect(x: 0.96, y: 0.96, width: 0.04, height: 0.04),
+            CGRect(x: -0.05, y: 0.98, width: 0.08, height: 0.08)
+        ]
+        for target in cornerTargets {
+            let roi = GolfBallDetectorService.crop640RegionOfInterest(
+                around: target,
+                orientedImageSize: CGSize(width: 1920, height: 1080)
+            )
+            #expect(roi.minX >= 0.0)
+            #expect(roi.minY >= 0.0)
+            #expect(roi.maxX <= 1.0)
+            #expect(roi.maxY <= 1.0)
+            #expect(fullFrame.contains(roi))
+            #expect(abs(roi.width - (640.0 / 1920.0)) < 1e-6)
+            #expect(abs(roi.height - (640.0 / 1080.0)) < 1e-6)
+        }
+
+        // 3. targetBox が 640px 相当を超える場合・フレーム全体 [0,1] を超える場合・異常サイズ時の安全性
+        let wideTarget = CGRect(x: 0.15, y: 0.10, width: 0.75, height: 0.80)
+        let wideROI = GolfBallDetectorService.crop640RegionOfInterest(
+            around: wideTarget,
+            orientedImageSize: CGSize(width: 1920, height: 1080)
+        )
+        #expect(fullFrame.contains(wideROI))
+        #expect(abs(wideROI.width - 0.75) < 1e-6)
+        #expect(abs(wideROI.height - 0.80) < 1e-6)
+
+        let oversizedTarget = CGRect(x: -0.20, y: -0.30, width: 1.40, height: 1.50)
+        let oversizedROI = GolfBallDetectorService.crop640RegionOfInterest(
+            around: oversizedTarget,
+            orientedImageSize: CGSize(width: 1920, height: 1080)
+        )
+        #expect(fullFrame.contains(oversizedROI))
+        #expect(oversizedROI == fullFrame)
+
+        let zeroSizeROI = GolfBallDetectorService.crop640RegionOfInterest(
+            around: smallBox,
+            orientedImageSize: .zero
+        )
+        #expect(zeroSizeROI == fullFrame)
+    }
+
+    @Test func unnormalizeBoundingBoxAndCameraSensorRectRoundTripAccurately() {
+        let fullROI = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let sampleBox = CGRect(x: 0.25, y: 0.40, width: 0.12, height: 0.08)
+        #expect(GolfBallDetectorService.unnormalizeBoundingBox(sampleBox, fromRegionOfInterest: fullROI) == sampleBox)
+
+        // 1. フルフレーム正解矩形 -> ROI内正規化矩形 -> unnormalizeBoundingBox の往復誤差 < 1e-6
+        let roundTripCases: [(size: CGSize, searchBox: CGRect, fullFrameBallBox: CGRect)] = [
+            (
+                CGSize(width: 1920, height: 1080),
+                CGRect(x: 0.42, y: 0.30, width: 0.14, height: 0.20),
+                CGRect(x: 0.48, y: 0.37, width: 0.018, height: 0.032)
+            ),
+            (
+                CGSize(width: 1080, height: 1920),
+                CGRect(x: 0.02, y: 0.03, width: 0.10, height: 0.10),
+                CGRect(x: 0.05, y: 0.06, width: 0.024, height: 0.014)
+            ),
+            (
+                CGSize(width: 3840, height: 2160),
+                CGRect(x: 0.84, y: 0.78, width: 0.12, height: 0.16),
+                CGRect(x: 0.91, y: 0.86, width: 0.015, height: 0.026)
+            )
+        ]
+        for tc in roundTripCases {
+            let roi = GolfBallDetectorService.crop640RegionOfInterest(
+                around: tc.searchBox,
+                orientedImageSize: tc.size
+            )
+            let roiLocalBox = CGRect(
+                x: (tc.fullFrameBallBox.minX - roi.minX) / roi.width,
+                y: (tc.fullFrameBallBox.minY - roi.minY) / roi.height,
+                width: tc.fullFrameBallBox.width / roi.width,
+                height: tc.fullFrameBallBox.height / roi.height
+            )
+            let restored = GolfBallDetectorService.unnormalizeBoundingBox(
+                roiLocalBox,
+                fromRegionOfInterest: roi
+            )
+            #expect(abs(restored.minX - tc.fullFrameBallBox.minX) < 1e-6)
+            #expect(abs(restored.minY - tc.fullFrameBallBox.minY) < 1e-6)
+            #expect(abs(restored.width - tc.fullFrameBallBox.width) < 1e-6)
+            #expect(abs(restored.height - tc.fullFrameBallBox.height) < 1e-6)
+        }
+
+        // 2. 全8向きでの uprightVisionPoint 明示期待値テーブル検証 + rawBufferPoint 逆変換一致
+        let rawSample = CGPoint(x: 0.20, y: 0.35)
+        let pointExpectations: [(orientation: CGImagePropertyOrientation, expected: CGPoint)] = [
+            (.up, CGPoint(x: 0.20, y: 0.65)),
+            (.down, CGPoint(x: 0.80, y: 0.35)),
+            (.right, CGPoint(x: 0.65, y: 0.80)),
+            (.left, CGPoint(x: 0.35, y: 0.20)),
+            (.upMirrored, CGPoint(x: 0.80, y: 0.65)),
+            (.downMirrored, CGPoint(x: 0.20, y: 0.35)),
+            (.leftMirrored, CGPoint(x: 0.35, y: 0.80)),
+            (.rightMirrored, CGPoint(x: 0.65, y: 0.20))
+        ]
+        for item in pointExpectations {
+            let upright = CameraManager.uprightVisionPoint(
+                fromRawBufferPoint: rawSample,
+                orientation: item.orientation
+            )
+            #expect(abs(upright.x - item.expected.x) < 1e-9)
+            #expect(abs(upright.y - item.expected.y) < 1e-9)
+
+            let rawBack = VideoAnalyzer.rawBufferPoint(
+                fromVisionPoint: upright,
+                orientation: item.orientation
+            )
+            #expect(abs(rawBack.x - rawSample.x) < 1e-9)
+            #expect(abs(rawBack.y - rawSample.y) < 1e-9)
+        }
+
+        // 3. 全8向きでの sensorVisionRect <-> uprightVisionRect 明示期待値 & 往復一致検証
+        let sensorRectSample = CGRect(x: 0.10, y: 0.20, width: 0.30, height: 0.15)
+        // sensorRectSample corresponds to raw X in [0.10, 0.40], raw Y in [0.65, 0.80]
+        let rectExpectations: [(orientation: CGImagePropertyOrientation, expected: CGRect)] = [
+            (.up, CGRect(x: 0.10, y: 0.20, width: 0.30, height: 0.15)),
+            (.down, CGRect(x: 0.60, y: 0.65, width: 0.30, height: 0.15)),
+            (.right, CGRect(x: 0.20, y: 0.60, width: 0.15, height: 0.30)),
+            (.left, CGRect(x: 0.65, y: 0.10, width: 0.15, height: 0.30)),
+            (.upMirrored, CGRect(x: 0.60, y: 0.20, width: 0.30, height: 0.15)),
+            (.downMirrored, CGRect(x: 0.10, y: 0.65, width: 0.30, height: 0.15)),
+            (.leftMirrored, CGRect(x: 0.65, y: 0.60, width: 0.15, height: 0.30)),
+            (.rightMirrored, CGRect(x: 0.20, y: 0.10, width: 0.15, height: 0.30))
+        ]
+        for item in rectExpectations {
+            let upright = CameraManager.uprightVisionRect(
+                fromSensorVisionRect: sensorRectSample,
+                uprightOrientation: item.orientation
+            )
+            #expect(abs(upright.minX - item.expected.minX) < 1e-9)
+            #expect(abs(upright.minY - item.expected.minY) < 1e-9)
+            #expect(abs(upright.width - item.expected.width) < 1e-9)
+            #expect(abs(upright.height - item.expected.height) < 1e-9)
+
+            let sensorBack = CameraManager.sensorVisionRect(
+                fromUprightVisionRect: upright,
+                uprightOrientation: item.orientation
+            )
+            #expect(abs(sensorBack.minX - sensorRectSample.minX) < 1e-9)
+            #expect(abs(sensorBack.minY - sensorRectSample.minY) < 1e-9)
+            #expect(abs(sensorBack.width - sensorRectSample.width) < 1e-9)
+            #expect(abs(sensorBack.height - sensorRectSample.height) < 1e-9)
+        }
+    }
+
+    @Test func detectFlightBallResetsRegionOfInterestAfterROIAndFullFrameRuns() throws {
+        guard let request = GolfBallDetectorService.shared.makeReusableRequest() else {
+            Issue.record("MyObjectDetector 6 request could not be created")
+            return
+        }
+
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            1920,
+            1080,
+            kCVPixelFormatType_32BGRA,
+            nil,
+            &pixelBuffer
+        )
+        #expect(status == kCVReturnSuccess)
+        guard let buffer = pixelBuffer else { return }
+
+        let searchBox = CGRect(x: 0.82, y: 0.72, width: 0.16, height: 0.26)
+        var roiConfig = AnalyzerConfig.Flight.default
+        roiConfig.useCrop640ROI = true
+        let roiResult = VideoAnalyzer.detectFlightBall(
+            in: buffer,
+            request: request,
+            orientation: .up,
+            searchBox: searchBox,
+            config: roiConfig
+        )
+        #expect(!roiResult.diagnostics.contains(where: { $0.contains("request-failed") }))
+        #expect(request.regionOfInterest == CGRect(x: 0, y: 0, width: 1, height: 1))
+
+        var fullConfig = AnalyzerConfig.Flight.default
+        fullConfig.useCrop640ROI = false
+        let fullResult = VideoAnalyzer.detectFlightBall(
+            in: buffer,
+            request: request,
+            orientation: .up,
+            searchBox: searchBox,
+            config: fullConfig
+        )
+        #expect(!fullResult.diagnostics.contains(where: { $0.contains("request-failed") }))
+        #expect(request.regionOfInterest == CGRect(x: 0, y: 0, width: 1, height: 1))
     }
 
 }

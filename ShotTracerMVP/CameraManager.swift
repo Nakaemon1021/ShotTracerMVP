@@ -901,6 +901,70 @@ final class CameraManager: NSObject {
         ).standardized
     }
 
+    nonisolated static func uprightVisionPoint(
+        fromRawBufferPoint rawPoint: CGPoint,
+        orientation: CGImagePropertyOrientation
+    ) -> CGPoint {
+        let rx = rawPoint.x
+        let ry = rawPoint.y
+        let dx: CGFloat
+        let dy: CGFloat
+        switch orientation {
+        case .up:
+            dx = rx
+            dy = ry
+        case .down:
+            dx = 1.0 - rx
+            dy = 1.0 - ry
+        case .right:
+            dx = 1.0 - ry
+            dy = rx
+        case .left:
+            dx = ry
+            dy = 1.0 - rx
+        case .upMirrored:
+            dx = 1.0 - rx
+            dy = ry
+        case .downMirrored:
+            dx = rx
+            dy = 1.0 - ry
+        case .leftMirrored:
+            dx = ry
+            dy = rx
+        case .rightMirrored:
+            dx = 1.0 - ry
+            dy = 1.0 - rx
+        }
+        return CGPoint(x: dx, y: 1.0 - dy)
+    }
+
+    nonisolated static func uprightVisionRect(
+        fromSensorVisionRect sensorRect: CGRect,
+        uprightOrientation: CGImagePropertyOrientation
+    ) -> CGRect {
+        let standardized = sensorRect.standardized
+        let rawCorner1 = CGPoint(x: standardized.minX, y: 1.0 - standardized.maxY)
+        let rawCorner2 = CGPoint(x: standardized.maxX, y: 1.0 - standardized.minY)
+        let upright1 = uprightVisionPoint(
+            fromRawBufferPoint: rawCorner1,
+            orientation: uprightOrientation
+        )
+        let upright2 = uprightVisionPoint(
+            fromRawBufferPoint: rawCorner2,
+            orientation: uprightOrientation
+        )
+        let minVX = min(upright1.x, upright2.x)
+        let maxVX = max(upright1.x, upright2.x)
+        let minVY = min(upright1.y, upright2.y)
+        let maxVY = max(upright1.y, upright2.y)
+        return CGRect(
+            x: minVX,
+            y: minVY,
+            width: maxVX - minVX,
+            height: maxVY - minVY
+        ).standardized
+    }
+
     nonisolated static func trackingSeedBox(forDetectedSensorBox box: CGRect) -> CGRect {
         let width = max(0.036, min(0.14, box.width * 1.35))
         let height = max(0.036 * (16.0 / 9.0), min(0.20, box.height * 1.35))
@@ -1068,6 +1132,22 @@ final class CameraManager: NSObject {
             return nil
         }
 
+        let fullFrameROI = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let targetUprightBox = Self.uprightVisionRect(
+            fromSensorVisionRect: acceptedSensorBox,
+            uprightOrientation: uprightVisionOrientation
+        )
+        let orientedSize = GolfBallDetectorService.orientedImageSize(
+            for: pixelBuffer,
+            orientation: uprightVisionOrientation
+        )
+        let activeROI = GolfBallDetectorService.crop640RegionOfInterest(
+            around: targetUprightBox,
+            orientedImageSize: orientedSize
+        )
+        request.regionOfInterest = activeROI
+        defer { request.regionOfInterest = fullFrameROI }
+
         do {
             try VNImageRequestHandler(
                 cvPixelBuffer: pixelBuffer,
@@ -1084,11 +1164,15 @@ final class CameraManager: NSObject {
 
         for obs in rawResults {
             if let ballLabel = obs.labels.first(where: { Self.isGolfBallLabel($0.identifier) }) {
+                let uprightBox = GolfBallDetectorService.unnormalizeBoundingBox(
+                    obs.boundingBox,
+                    fromRegionOfInterest: activeROI
+                )
                 mappedObservations.append(
                     AutoScanBallObservation(
                         label: ballLabel.identifier,
                         confidence: ballLabel.confidence,
-                        uprightVisionBox: obs.boundingBox
+                        uprightVisionBox: uprightBox
                     )
                 )
             }

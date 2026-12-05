@@ -1,0 +1,17 @@
+{
+  "autoVsManualClubComparison" : {
+    "clubBandMatchRate" : 0,
+    "comparedShotCount" : 2,
+    "fallbackRate" : 1,
+    "isSyntheticSubstitute" : false,
+    "meanAbsBallSpeedDiffMS" : 2.929464285714282,
+    "meanAbsCarryDiffYards" : 9.586928942113886,
+    "meanAbsLaunchDiffDeg" : 2.193005952380954,
+    "meanClubBandConfidence" : 0.06
+  },
+  "evalVideoCount" : 2,
+  "generatedAt" : "2026-12-04T23:22:41Z",
+  "meanProcessingTimeSeconds" : 2.6119725833414122,
+  "shotDetectionSuccessRate" : 1,
+  "version" : 1
+}

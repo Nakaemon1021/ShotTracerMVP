@@ -17,7 +17,7 @@ import UIKit
 import Photos
 
 class MeasurementViewModel: ObservableObject {
-    static let autoClubOption: String = ClubCalibration.autoOption
+    nonisolated static let autoClubOption: String = ClubCalibration.autoOption
     static let supportedClubs: [String] = ["Driver", "3W", "5W", "7I", "9I", "PW", "SW"]
     static var clubMenuOptions: [String] { [autoClubOption] + supportedClubs }
 
